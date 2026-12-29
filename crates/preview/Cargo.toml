@@ -1,0 +1,18 @@
+[package]
+name = "preview"
+description = "How the window and the service talk to centersearch-preview, the program that draws files for the preview pane."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+core-protocol.workspace = true
+media-db.workspace = true
+postcard.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

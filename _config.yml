@@ -1,0 +1,22 @@
+# The project's website on GitHub Pages, made from README.md and docs.
+title: CenterSearch
+description: >-
+  A one-stop center for searching your computer and the computers you connect to
+  on your local network. Finds files and folders by name as you type, and text
+  inside documents and images with local AI. Private: nothing leaves your
+  computers. For Windows and Linux.
+theme: jekyll-theme-primer
+# The README has its own heading, so the layout adds none above it.
+defaults:
+  - scope:
+      path: README.md
+    values:
+      title: CenterSearch
+exclude:
+  - crates
+  - tests
+  - Cargo.toml
+  - Cargo.lock
+  - packaging
+  - deny.toml
+  - rustfmt.toml

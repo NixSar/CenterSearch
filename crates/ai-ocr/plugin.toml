@@ -1,0 +1,51 @@
+name = "OCR"
+version = "1.0.0"
+kind = "worker"
+program = "ai-ocr"
+network = "none"
+description = "Indexes the text in images and PDF files."
+tasks = ["ocr"]
+protocol = 6
+models = ["pp-ocrv5-mobile.csocr"]
+
+[[setting]]
+key = "gpu"
+label = "Prefer GPU (Runs OCR on the GPU. If the GPU cannot be used, OCR runs on the CPU, which is much slower.)"
+type = "bool"
+default = true
+
+[[setting]]
+key = "auto"
+label = "Detect alphabets automatically (Tries to index text in every alphabet set to Detect. When off, only alphabets set to Always use are indexed.)"
+type = "bool"
+default = true
+
+[[setting]]
+key = "latin"
+label = "Latin"
+type = "choice"
+choices = ["Detect", "Always use", "Never use"]
+
+[[setting]]
+key = "cyrillic"
+label = "Cyrillic"
+type = "choice"
+choices = ["Detect", "Always use", "Never use"]
+
+[[setting]]
+key = "greek"
+label = "Greek"
+type = "choice"
+choices = ["Detect", "Always use", "Never use"]
+
+[[setting]]
+key = "chinese"
+label = "Chinese and Japanese"
+type = "choice"
+choices = ["Detect", "Always use", "Never use"]
+
+[[setting]]
+key = "korean"
+label = "Korean"
+type = "choice"
+choices = ["Detect", "Always use", "Never use"]

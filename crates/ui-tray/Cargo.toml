@@ -1,0 +1,90 @@
+[package]
+name = "ui-tray"
+description = "The search window: search box, results, preview, help and settings. Talks to the service over the local channel."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ui_tray"
+path = "src/lib.rs"
+
+[[bin]]
+name = "centersearch-tray"
+path = "src/main.rs"
+
+# The Linux installer.
+[[bin]]
+name = "centersearch-setup"
+path = "src/setup_main.rs"
+
+[dependencies]
+# Installing and removing the access service, and Windows' firewall.
+access.workspace = true
+core-protocol.workspace = true
+channel.workspace = true
+localtime.workspace = true
+# Settings > Plugins: the random bytes of a new key file.
+media-db.workspace = true
+query-engine.workspace = true
+preview.workspace = true
+eframe = { version = "0.34", default-features = false, features = ["default_fonts", "glow", "wayland"] }
+rfd = "0.17"
+serde.workspace = true
+toml.workspace = true
+zeroize.workspace = true
+# On Linux the tray icon talks to the desktop over D-Bus (StatusNotifierItem,
+# the `ksni` option): no GTK and no GTK event loop, and left clicks arrive.
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+
+[target.'cfg(windows)'.dependencies]
+global-hotkey = "0.11"
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_NetworkManagement_WNet",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+# The Linux hotkey (the GlobalShortcuts portal) and the system's look (the
+# Settings portal), on the async-io runtime the tray icon's D-Bus code
+# already uses.
+ashpd = { version = "0.14", default-features = false, features = ["global_shortcuts", "settings", "async-io"] }
+futures-util = { version = "0.3", default-features = false }
+# Delete: moving items to the freedesktop trash.
+trash = "5.4.0"
+# The sound of videos: PulseAudio's library, loaded when one is played.
+libloading = "0.8"
+# Copy and Cut: files on the Wayland clipboard.
+wl-clipboard-rs = "0.9.5"
+# Dragging files out: Wayland's drag, on the window's own connection.
+libc.workspace = true
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+
+[dev-dependencies]
+test-folders = { path = "../../tests/folders" }
+
+# Calls into the operating system need `unsafe`. It is allowed only in the
+# parts that make those calls.
+[lints.rust]
+unsafe_code = "deny"

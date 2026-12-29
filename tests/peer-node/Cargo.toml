@@ -1,0 +1,16 @@
+[package]
+name = "peer-node"
+description = "Another machine for the tests: announces itself on the network and answers paired machines with five made-up rows."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+core-protocol.workspace = true
+net-peer.workspace = true
+
+[lints]
+workspace = true

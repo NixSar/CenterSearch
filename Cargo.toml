@@ -1,0 +1,120 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core-protocol",
+    "crates/index-store",
+    "crates/fs-generic",
+    "crates/fs-ntfs",
+    "crates/fs-network",
+    "crates/access",
+    "crates/query-engine",
+    "crates/channel",
+    "crates/fence",
+    "crates/localtime",
+    "crates/service",
+    "crates/ui-tray",
+    "crates/plugin-sdk",
+    "crates/plugin-file",
+    "crates/net-peer",
+    "crates/media-db",
+    "crates/ai-runtime",
+    "crates/pictures",
+    "crates/preview",
+    "crates/ai-ocr",
+    "crates/documents",
+    "tests",
+    "tests/folders",
+    "tests/test-plugin",
+    "tests/peer-node",
+    "tests/installed-check",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["NixSar"]
+publish = false
+
+[workspace.dependencies]
+core-protocol = { path = "crates/core-protocol" }
+index-store = { path = "crates/index-store" }
+fs-generic = { path = "crates/fs-generic" }
+fs-ntfs = { path = "crates/fs-ntfs" }
+fs-network = { path = "crates/fs-network" }
+access = { path = "crates/access" }
+query-engine = { path = "crates/query-engine" }
+channel = { path = "crates/channel" }
+localtime = { path = "crates/localtime" }
+service = { path = "crates/service" }
+plugin-sdk = { path = "crates/plugin-sdk" }
+net-peer = { path = "crates/net-peer" }
+media-db = { path = "crates/media-db" }
+ai-runtime = { path = "crates/ai-runtime" }
+plugin-file = { path = "crates/plugin-file" }
+pictures = { path = "crates/pictures" }
+preview = { path = "crates/preview" }
+fence = { path = "crates/fence" }
+
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+rayon = "1.12"
+memchr = "2.8"
+crc32fast = "1.5"
+lz4_flex = "0.11"
+windows-sys = "0.61"
+regex = { version = "1.12", default-features = false, features = ["std", "unicode", "perf"] }
+inotify = { version = "0.11", default-features = false }
+toml = "0.9"
+libc = "0.2"
+mdns-sd = "0.23"
+snow = "0.10"
+curve25519-dalek = "5"
+sha2 = "0.11"
+zeroize = "1"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+redb = "2"
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = "0.11"
+blake2 = "0.11"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = false
+
+# The storage and encryption of media-db are optimised in debug builds too:
+# without that they are many times slower.
+[profile.dev.package.media-db]
+opt-level = 3
+[profile.dev.package.redb]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.chacha20]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.poly1305]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.zeroize]
+opt-level = 3
+[profile.dev.package.postcard]
+opt-level = 3

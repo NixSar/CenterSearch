@@ -1,0 +1,24 @@
+[package]
+name = "plugin-sdk"
+description = "The library a CenterSearch plugin is built on: handshake, messages, settings and health replies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+core-protocol.workspace = true
+serde.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+centersearch-tests = { path = "../../tests" }
+
+# Unsafe code is allowed only in the `sys` module, which takes the opened
+# image from the service.
+[lints.rust]
+unsafe_code = "deny"

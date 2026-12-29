@@ -1,0 +1,23 @@
+[package]
+name = "plugin-file"
+description = "A CenterSearch plugin as one file: a zip archive with its manifest, program, libraries and models."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "plugin_file"
+
+[[bin]]
+name = "plugin-pack"
+path = "src/bin/plugin-pack.rs"
+
+[dependencies]
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = "1"
+
+[lints]
+workspace = true

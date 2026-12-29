@@ -1,0 +1,36 @@
+[package]
+name = "channel"
+description = "The local channel between the tray app and the service: a named pipe on Windows, a Unix socket on Linux, and who is on the other end."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+core-protocol.workspace = true
+zeroize.workspace = true
+serde.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+# Calls into the operating system need `unsafe`. It is allowed only in the
+# `sys` modules, each block with the reason it is sound.
+[lints.rust]
+unsafe_code = "deny"

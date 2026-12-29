@@ -1,0 +1,97 @@
+[package]
+name = "centersearch-tests"
+description = "Tests that check CenterSearch modules working together."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[[test]]
+name = "protocol"
+path = "protocol.rs"
+
+[[test]]
+name = "index_store"
+path = "index_store.rs"
+
+[[test]]
+name = "fs_generic"
+path = "fs_generic.rs"
+
+[[test]]
+name = "fs_ntfs"
+path = "fs_ntfs.rs"
+
+[[test]]
+name = "fs_network"
+path = "fs_network.rs"
+
+[[test]]
+name = "query_engine"
+path = "query_engine.rs"
+
+[[test]]
+name = "service"
+path = "service.rs"
+
+[[test]]
+name = "tray"
+path = "tray.rs"
+
+[[test]]
+name = "plugins"
+path = "plugins.rs"
+
+[[test]]
+name = "actions"
+path = "actions.rs"
+
+[[test]]
+name = "net_peer"
+path = "net_peer.rs"
+
+[[test]]
+name = "retest"
+path = "retest.rs"
+
+[[test]]
+name = "media_db"
+path = "media_db.rs"
+
+[[test]]
+name = "ai_runtime"
+path = "ai_runtime.rs"
+
+[[test]]
+name = "ocr_real"
+path = "ocr_real.rs"
+
+[dependencies]
+channel.workspace = true
+core-protocol.workspace = true
+index-store.workspace = true
+test-folders = { path = "folders" }
+
+[dev-dependencies]
+access.workspace = true
+ai-runtime.workspace = true
+plugin-file.workspace = true
+preview.workspace = true
+fs-generic.workspace = true
+fs-ntfs.workspace = true
+fs-network.workspace = true
+media-db.workspace = true
+net-peer.workspace = true
+query-engine.workspace = true
+redb.workspace = true
+serde.workspace = true
+service.workspace = true
+ui-tray = { path = "../crates/ui-tray" }
+
+[lints]
+workspace = true

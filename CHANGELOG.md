@@ -1,0 +1,60 @@
+# Changelog
+
+## 1.0.0
+
+The first release.
+
+- Search: finds files and folders by name as you type, on Windows and Linux,
+  with exact phrases, "or", "not", wildcards, regular expressions, and
+  filters for file types, sizes, dates, attributes and folders.
+- Locations: whole drives, single folders and network folders, chosen in
+  Settings. NTFS drives are read from their file table and followed through
+  their change journal on Windows. The index follows changes by itself.
+- Default ignore list: on drives that are indexed as a whole, temporary files,
+  caches and the system's own files are left out. Each drive has a tick under
+  Settings > Indexing to turn its list off.
+- Excluded folders: each location has its own list of folders that are not
+  indexed, and can be excluded from plugins.
+- Text in files: the Documents plugin reads PDF, Word, Excel, PowerPoint,
+  OpenDocument, RTF, EPUB, HTML, Markdown, CSV and plain text files. The search
+  box finds files by that text through an index of its words, and `doctext:`
+  looks in it alone.
+- Text in images: the OCR plugin reads images, camera RAW files and PDF
+  documents on the GPU, or on the CPU, in Latin, Cyrillic,
+  Greek, Chinese, Japanese and Korean script. It is found the same
+  way, and `ocrtext:` looks in it alone. `content:` looks in both.
+- Text in images on the NPU: on computers with a Snapdragon X or X2, the
+  installer offers an OCR plugin that reads on the NPU and keeps the GPU
+  free. It is downloaded when its box is ticked.
+- Encryption: the text read from files is stored encrypted, under a
+  password, a key file or both, together with the computer's key store.
+- Preview: images, PDFs, Photoshop files, videos and music, which can be
+  played, text files, Markdown and the text of documents, beside the results.
+  It opens at the first match.
+- Saved searches with keywords, and a search history. The last searches are
+  listed under the search box when you click in it.
+- Actions: open, copy, cut, share paths, delete, properties and your own
+  commands in the right-click menu. Results can be dragged into folders and
+  other programs.
+- Paired computers: searches your other computers on the local network over
+  an encrypted connection, paired by a code.
+- Plugins: single files that run with few rights, each with a tick. A plugin's
+  row tells files that could not be read from files without access and files
+  that are only online, such as those of OneDrive. The latter are never
+  downloaded.
+- Every user of a computer has a CenterSearch of their own: program, index,
+  stored text, settings, log and paired computers.
+- The installer offers two choices. With administrator rights CenterSearch finds
+  all files on all drives by name and starts with the computer. With user rights
+  it finds the files your account can open, and no administrator is needed. With
+  both it runs with the rights of your account.
+- Linux: one package for all systems, with an installer that opens with a double
+  click.
+- The log names drives, folders and the files a plugin could not read by their
+  full path, with the reason. It is in the folder of your account.
+- Settings > About shows whether there is a newer version, when asked or, if
+  turned on, at each start.
+- Removing CenterSearch can delete the index, the stored text and all
+  settings too.
+- Help in the window, a tray icon, and a keyboard shortcut that opens
+  CenterSearch from any program.

@@ -1,0 +1,15 @@
+[package]
+name = "test-plugin"
+description = "A CenterSearch plugin for the tests: answers searches, and on request crashes, answers slowly, sends garbage or tries what it may not."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-sdk.workspace = true
+
+[lints]
+workspace = true

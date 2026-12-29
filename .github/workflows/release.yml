@@ -1,0 +1,111 @@
+# Builds CenterSearch for every system. A pushed tag such as v1.0.0 also
+# puts the packages in a pre-release; started by hand, they stay with the run.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      # Each system is built to the end, also when another one fails.
+      fail-fast: false
+      matrix:
+        include:
+          - { system: windows-x64, runner: windows-2022, arch: x64 }
+          - { system: windows-arm64, runner: windows-11-arm, arch: arm64 }
+          - { system: linux-x64, runner: ubuntu-22.04 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The version
+        run: |
+          version=$(bash packaging/version.sh)
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, Cargo.toml says $version."
+            exit 1
+          fi
+          if ! grep -qx "## $version" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md says nothing about $version."
+            exit 1
+          fi
+      - name: Rust
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+      - name: Libraries and models
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash packaging/fetch.sh ${{ matrix.system }}
+      - name: Build
+        run: bash packaging/stage.sh ${{ matrix.system }}
+      - name: Installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          $given = "/DVersion=$env:VERSION", "/DArch=${{ matrix.arch }}"
+          if ('${{ matrix.arch }}' -eq 'arm64') {
+            # What the installer downloads for the NPU, checked by these.
+            $npu = Get-Item target\release-files\ocr-npu.csplugin
+            $given += "/DNpuSum=$((Get-FileHash $npu).Hash.ToLower())", "/DNpuBytes=$($npu.Length)"
+          }
+          & $iscc /Qp @given packaging\windows\CenterSearch.iss
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Install and remove it
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: packaging\windows\check.ps1
+      - name: Package
+        if: runner.os == 'Linux'
+        run: bash packaging/linux/packages.sh
+      - name: Install and remove it
+        if: runner.os == 'Linux'
+        # Every account may write to /opt on GitHub's computers, and the
+        # access service installs only where nobody but root may. Services
+        # of the account run there without a sign-in only with "linger".
+        run: |
+          sudo chmod 755 /opt
+          sudo loginctl enable-linger "$USER"
+          bash packaging/linux/check.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.system }}
+          path: target/release-files/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd files && sha256sum -- * > SHA256SUMS.txt)
+          # What the changelog says about this version.
+          awk -v v="## ${GITHUB_REF_NAME#v}" '$0 == v { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          # A pre-release: the update check does not find it until it is made
+          # the latest release by hand.
+          gh release create "$GITHUB_REF_NAME" files/* --verify-tag --prerelease --title "CenterSearch ${GITHUB_REF_NAME#v}" --notes-file notes.md

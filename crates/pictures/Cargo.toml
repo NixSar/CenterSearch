@@ -1,0 +1,51 @@
+[package]
+name = "pictures"
+description = "Image files and PDF pages to pixels, and centersearch-preview, the program that draws them for the preview pane."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "pictures"
+path = "src/lib.rs"
+
+[[bin]]
+name = "centersearch-preview"
+path = "src/main.rs"
+
+[dependencies]
+core-protocol.workspace = true
+preview.workspace = true
+plugin-sdk.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff"] }
+heifer = "1.7"
+pdfium-render = "0.9"
+libloading = "0.8"
+encoding_rs = "0.8.44"
+chardetng = "1.0.0"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+
+[dev-dependencies]
+test-folders = { path = "../../tests/folders" }
+flate2 = "1.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+fence.workspace = true
+
+# Giving up rights asks the system: all of it is in `shut_in`. FFmpeg is
+# called in `ffmpeg` alone.
+[lints.rust]
+unsafe_code = "deny"

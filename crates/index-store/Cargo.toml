@@ -1,0 +1,23 @@
+[package]
+name = "index-store"
+description = "The in-memory list of every file and folder CenterSearch knows, searched on every keystroke."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+memchr.workspace = true
+crc32fast.workspace = true
+lz4_flex.workspace = true
+icu_normalizer.workspace = true
+
+[dev-dependencies]
+test-folders = { path = "../../tests/folders" }
+
+[lints]
+workspace = true

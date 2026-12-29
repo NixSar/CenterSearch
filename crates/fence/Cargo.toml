@@ -1,0 +1,17 @@
+[package]
+name = "fence"
+description = "Shuts a program in on Linux: which files it opens and which sockets it makes. Empty on other systems."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+# Shutting a program in asks the system: every block has the reason it is
+# sound.
+[lints.rust]
+unsafe_code = "deny"

@@ -1,0 +1,42 @@
+# License and source checks for every dependency. Run: cargo deny check
+
+[graph]
+all-features = true
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    # Under eframe: clipboard support
+    # (BSL-1.0) and egui's built-in fonts (OFL-1.1, Ubuntu-font-1.0).
+    "BSL-1.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    # Licences at least as permissive as MIT and Apache-2.0. These ask for nothing at all, not
+    # even the copyright notice:
+    "Unlicense",
+    "CC0-1.0",
+    "0BSD",
+    "MIT-0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[advisories]
+version = 2

@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=CenterSearch
+GenericName=File search
+Comment=Find any file as you type, by its name or by the text in it
+Exec="@APP@/centersearch-tray"
+Icon=centersearch
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=search;find;files;ocr;
+Actions=Remove;
+
+[Desktop Action Remove]
+Name=Remove CenterSearch…
+Exec="@APP@/centersearch-setup" --remove --window

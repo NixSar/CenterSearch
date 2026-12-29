@@ -1,0 +1,56 @@
+[package]
+name = "access"
+description = "The access service: gives the CenterSearch of the users an administrator allowed the names of all files, never what is in them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "centersearch-access"
+path = "src/main.rs"
+
+[dependencies]
+channel.workspace = true
+chacha20poly1305.workspace = true
+core-protocol.workspace = true
+fs-generic.workspace = true
+fs-ntfs.workspace = true
+index-store.workspace = true
+serde.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Environment",
+    "Win32_System_EventLog",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Kernel",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security_Isolation"] }
+
+# Calls into the operating system need `unsafe`. It is allowed only in the
+# `sys` modules, each block with the reason it is sound.
+[lints.rust]
+unsafe_code = "deny"

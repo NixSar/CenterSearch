@@ -1,0 +1,20 @@
+[package]
+name = "localtime"
+description = "The local time offset in force at a given moment, by the system's time zone rules for that date. Used by the search window to show dates and by the service to read dates in search terms."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Time"] }
+
+[target.'cfg(not(windows))'.dependencies]
+libc.workspace = true
+
+# Asking the system for its time zone rules needs `unsafe`; each block
+# says why it is sound.
+[lints.rust]
+unsafe_code = "allow"

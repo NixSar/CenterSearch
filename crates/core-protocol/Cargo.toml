@@ -1,0 +1,18 @@
+[package]
+name = "core-protocol"
+description = "Messages shared by the CenterSearch service, tray app and plugins, and the rules for sending them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+toml.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
