@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use core_protocol::message::{
-    self as proto, Filter, MAX_NAME, MAX_PATH, MAX_SOURCES, ResultRow, Results, ServiceReply,
-    SourceKind, SourceState, SourceStatus, Status, Timestamp,
+    self as proto, Filter, MAX_NAME, MAX_PATH, MAX_SOURCES, ResultRow, Results, RowOpen,
+    ServiceReply, SourceKind, SourceState, SourceStatus, Status, Timestamp,
 };
 use index_store::{SortKey, VolumeId, VolumeState};
 use query_engine::{Clock, Options};
@@ -201,6 +201,11 @@ impl Stop {
         self.told.store(true, Ordering::Relaxed);
     }
 
+    /// Told to end, whatever time it has left.
+    pub fn is_told(&self) -> bool {
+        self.told.load(Ordering::Relaxed)
+    }
+
     pub fn is_due(&self) -> bool {
         self.told.load(Ordering::Relaxed) || Instant::now() >= self.until
     }
@@ -364,7 +369,12 @@ pub(crate) fn plugin_results(
 /// A paired machine's answer, as result rows under its name. The rows
 /// passed the checks of a machine's answer on arrival: none opens
 /// anything.
-pub(crate) fn peer_results(query: proto::RequestId, a: net_peer::Answered) -> Results {
+pub(crate) fn peer_results(query: proto::RequestId, mut a: net_peer::Answered) -> Results {
+    if a.files {
+        for r in a.rows.iter_mut().filter(|r| !r.is_dir && !r.cut) {
+            r.open = RowOpen::Copy;
+        }
+    }
     Results {
         query,
         source: proto::Source::Peer { machine: a.machine },
@@ -429,8 +439,11 @@ pub(crate) fn status(shared: &Shared, id: proto::RequestId) -> Status {
         Vec::new()
     };
     // Read before the locks below: the machines have a lock of their own.
-    let peers_on = shared.settings().settings.peers_on;
-    let peers = shared.peers.status(peers_on);
+    let (peers_on, limits) = {
+        let s = shared.settings();
+        (s.settings.peers_on, peers::Limits::of(&s.settings))
+    };
+    let peers = shared.peers.status(peers_on, limits);
     let images = crate::images::status(shared);
     let mut plugins = shared.plugins.status();
     crate::images::activities(shared, &mut plugins, &images);
@@ -726,9 +739,19 @@ pub(crate) fn command(
             setting,
         } => done_or_refused(*id, plugins::set_setting(shared, plugin, setting)),
         R::SetPeersOn { id, on } => done_or_refused(*id, peers::set_on(shared, *on)),
+        R::SetPeerLimits { id, machines, rows } => {
+            let limits = peers::Limits {
+                most: *machines,
+                rows: *rows,
+            };
+            done_or_refused(*id, peers::set_limits(shared, limits))
+        }
         R::Unpair { id, machine } => done_or_refused(*id, peers::unpair(shared, machine)),
         R::SetMachineOn { id, machine, on } => {
             done_or_refused(*id, peers::set_machine_on(shared, machine, *on))
+        }
+        R::SetMachineFiles { id, machine, on } => {
+            done_or_refused(*id, peers::set_machine_files(shared, machine, *on))
         }
         R::SendTextKey {
             id,
@@ -744,6 +767,8 @@ pub(crate) fn command(
             done_or_refused(*id, peers::pair_with(shared, machine, code))
         }
         R::Query(_)
+        | R::AskPeers(_)
+        | R::File { .. }
         | R::MoreRows { .. }
         | R::Cancel { .. }
         | R::PreviewText { .. }

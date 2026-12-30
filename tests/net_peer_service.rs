@@ -23,6 +23,9 @@ use super::{LIMIT, answers, loopback, node};
 #[path = "net_peer_service_pairing.rs"]
 mod pairing;
 
+#[path = "net_peer_service_copies.rs"]
+mod copies;
+
 const WAIT: Duration = Duration::from_secs(20);
 const SERIAL: u64 = 77;
 const SIZE: u64 = 1 << 30;
@@ -184,12 +187,22 @@ impl Tray {
         }
     }
 
-    /// Everything answered to a search for `text`, up to its AllDone.
+    /// Everything the paired machines answer to a search for `text`, up to
+    /// its AllDone.
     fn search(&mut self, text: &str) -> Vec<ServiceReply> {
         self.search_sorted(text, false)
     }
 
     fn search_sorted(&mut self, text: &str, descending: bool) -> Vec<ServiceReply> {
+        self.search_by(TrayRequest::AskPeers, text, descending)
+    }
+
+    fn search_by(
+        &mut self,
+        request: fn(Query) -> TrayRequest,
+        text: &str,
+        descending: bool,
+    ) -> Vec<ServiceReply> {
         let id = self.id();
         let q = Query {
             id,
@@ -203,7 +216,7 @@ impl Tray {
             rows: RowRange { start: 0, end: 100 },
             include_offline: false,
         };
-        self.link.send(&TrayRequest::Query(q)).unwrap();
+        self.link.send(&request(q)).unwrap();
         let mut out = Vec::new();
         loop {
             let r = self.answer();
@@ -262,6 +275,54 @@ fn turned_off_nothing_listens_and_the_setting_is_kept() {
     let svc = s.start(Vec::new());
     assert!(listens(port(&svc)));
     assert!(Tray::connect(&s).peers().on);
+}
+
+#[test]
+fn the_limits_are_kept_and_hold_at_once() {
+    let s = Setup::new("limits", true, false);
+    let svc = s.start(Vec::new());
+    let mut tray = Tray::connect(&s);
+    let shown = |tray: &mut Tray| {
+        let p = tray.peers();
+        (p.most, p.rows)
+    };
+    assert_eq!(shown(&mut tray), (10, 50));
+    let limits = |machines, rows| move |id| TrayRequest::SetPeerLimits { id, machines, rows };
+    assert_eq!(tray.command(limits(1, 20)), Ok(()));
+    assert_eq!(shown(&mut tray), (1, 20));
+
+    // The rows asked for from now on.
+    let b = node("peer-service-limits", "b", answers(300));
+    b.add_peer("svc", &svc.peer_node(|n| n.public_key()).unwrap())
+        .unwrap();
+    svc.peer_node(|n| {
+        n.add_peer("b", &b.public_key()).unwrap();
+        n.add_seen("b", loopback(&b), &b.public_key());
+    });
+    let given = tray.search("file").iter().find_map(|r| match r {
+        ServiceReply::Results(r) if matches!(r.source, Source::Peer { .. }) => {
+            Some((r.rows.len(), r.total))
+        }
+        _ => None,
+    });
+    assert_eq!(given, Some((20, 300)));
+
+    // One is paired: no code is shown and none is tried.
+    let code = tray.command(|id| TrayRequest::ShowPairingCode { id });
+    assert!(code.unwrap_err().contains("limit"));
+    let c = node("peer-service-limits", "c", answers(0));
+    svc.peer_node(|n| n.add_seen("c", loopback(&c), &c.public_key()));
+    let typed = tray.command(|id| TrayRequest::PairWith {
+        id,
+        machine: "c".into(),
+        code: "1234-5678".into(),
+    });
+    assert!(typed.unwrap_err().contains("limit"));
+
+    drop(tray);
+    svc.stop();
+    let _svc = s.start(Vec::new());
+    assert_eq!(shown(&mut Tray::connect(&s)), (1, 20));
 }
 
 /// The page in Settings says why sharing did not start, until it runs or is
@@ -372,19 +433,64 @@ fn a_search_brings_the_paired_machines_rows_under_its_name() {
     let rows = rows.unwrap_or_else(|| panic!("no rows of b: {replies:?}"));
     assert_eq!(rows.total, 5);
     assert_eq!(rows.rows, super::rows(5));
-    let done = |r: &ServiceReply| matches!(r, ServiceReply::SourceDone { source, .. } if *source == from_b);
-    assert!(replies.iter().any(done), "{replies:?}");
-    assert!(matches!(replies.last(), Some(ServiceReply::AllDone { .. })));
+    assert_eq!(replies.len(), 2, "its rows and the end: {replies:?}");
+
+    // A search of the own index does not ask it.
+    let of_b =
+        |r: &ServiceReply| matches!(r, ServiceReply::Results(r) if r.source == from_b.clone());
+    let replies = tray.search_by(TrayRequest::Query, "file", false);
+    assert!(!replies.iter().any(of_b), "{replies:?}");
 
     // Unticked, the machine is not asked.
     svc.peer_node(|n| n.set_on("b", false).unwrap());
     let replies = tray.search("file");
-    assert!(
-        !replies
-            .iter()
-            .any(|r| matches!(r, ServiceReply::Results(r) if r.source == from_b)),
-        "{replies:?}"
-    );
+    assert_eq!(replies.len(), 1, "only the end: {replies:?}");
+}
+
+#[test]
+fn a_newer_question_to_the_machines_takes_the_place_of_the_one_before() {
+    let s = Setup::new("newer", true, false);
+    let svc = s.start(Vec::new());
+    let mut tray = Tray::connect(&s);
+    let slow: net_peer::Answer = std::sync::Arc::new(|key, req| {
+        std::thread::sleep(Duration::from_millis(300));
+        answers(3)(key, req)
+    });
+    let b = node("peer-service-newer", "b", slow);
+    b.add_peer("svc", &svc.peer_node(|n| n.public_key()).unwrap())
+        .unwrap();
+    svc.peer_node(|n| {
+        n.add_peer("b", &b.public_key()).unwrap();
+        n.add_seen("b", loopback(&b), &b.public_key());
+    });
+    let ask = |id| {
+        TrayRequest::AskPeers(Query {
+            id,
+            text: "file".into(),
+            filters: Vec::new(),
+            shortcuts: Vec::new(),
+            sort: Sort {
+                key: SortKey::Name,
+                descending: false,
+            },
+            rows: RowRange { start: 0, end: 100 },
+            include_offline: false,
+        })
+    };
+    // Cancelled while it runs: its end comes, its rows do not.
+    tray.link.send(&ask(901)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    tray.link.send(&TrayRequest::Cancel { query: 901 }).unwrap();
+    assert!(matches!(
+        tray.answer(),
+        ServiceReply::AllDone { query: 901 }
+    ));
+    tray.link.send(&ask(902)).unwrap();
+    assert!(matches!(tray.answer(), ServiceReply::Results(r) if r.query == 902));
+    assert!(matches!(
+        tray.answer(),
+        ServiceReply::AllDone { query: 902 }
+    ));
 }
 
 #[test]
@@ -404,6 +510,7 @@ fn every_search_asks_the_machines_again_also_one_of_the_same_text() {
             total: n as u64,
             rows: super::rows(n),
             text: false,
+            files: false,
         })
     });
     let b = node("peer-service-again", "b", by_order);
@@ -463,6 +570,7 @@ fn a_paired_machine_is_answered_from_the_index() {
 
     let req = core_protocol::message::PeerRequest::Search {
         id: 9,
+        rows: 50,
         text: "txt".into(),
         filters: Vec::new(),
         shortcuts: Vec::new(),

@@ -233,6 +233,42 @@ fn a_paired_machines_name_is_not_given_to_another_key() {
 }
 
 #[test]
+fn with_the_most_paired_the_machine_that_shows_the_code_says_so_on_both() {
+    let (a, b, code) = showing("pair-full-there");
+    let first = node("pair-full-there", "first", answers(0));
+    pair(&first, &b);
+    b.set_most(1);
+    assert_eq!(a.pair_with("b", &code), Err(PairError::TheyAreFull));
+    assert_eq!(b.pairing().last, Some(PairOutcome::Full("a".into())));
+    assert!(!paired(&a, "b") && !paired(&b, "a"));
+    // A wrong code is not told that there is no room.
+    assert_eq!(a.pair_with("b", &other(&code)), Err(PairError::NoMatch));
+    // The one paired already stays, and a higher number makes room.
+    assert_eq!(ask(&first, LIMIT).len(), 1);
+    b.set_most(2);
+    assert_eq!(a.pair_with("b", &code), Ok(()));
+    b.set_most(1);
+    assert!(paired(&b, "a") && paired(&b, "first"));
+}
+
+#[test]
+fn with_the_most_paired_the_machine_that_types_the_code_asks_nothing() {
+    let (a, b, code) = showing("pair-full-here");
+    a.add_peer("first", &[7; 32]).unwrap();
+    a.set_most(1);
+    assert_eq!(a.pair_with("b", &code), Err(PairError::Full));
+    assert_eq!(b.pairing().last, None);
+    a.unpair("first").unwrap();
+    assert_eq!(a.pair_with("b", &code), Ok(()));
+    // Paired again under the same key, as after an unpairing on one side
+    // only, it takes no place of its own.
+    a.unpair("b").unwrap();
+    b.set_most(1);
+    let code = b.show_code().unwrap();
+    assert_eq!(a.pair_with("b", &code), Ok(()));
+}
+
+#[test]
 fn unpairing_the_machine_just_paired_takes_its_notice_away() {
     let (a, b, code) = showing("pair-unpair");
     assert_eq!(a.pair_with("b", &code), Ok(()));

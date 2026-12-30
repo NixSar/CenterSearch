@@ -66,7 +66,8 @@ desktop. The [manual](docs/getting-started.md) explains everything else.
   SMB and NFS on Linux.
 - **Everyone has their own.** Each user of a computer has a CenterSearch of their
   own, with an index nobody else sees.
-- **Paired computers.** Search your other computers over the local network.
+- **Paired computers.** Search your other computers over the local network, and
+  open and copy their files where you allow it.
   Pair them once with a code; the connection is encrypted.
   [Paired computers](docs/machines.md)
 

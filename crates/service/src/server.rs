@@ -11,14 +11,15 @@ use channel::{Connection, Framed, Listener};
 use core_protocol::ProtocolError;
 use core_protocol::handshake::{Hello, HelloReply, Refusal, Role, check_hello};
 use core_protocol::message::{
-    Query, Results, RowOpen, RowRange, ServiceReply, Source, TrayRequest,
+    FileAsk, FileReply, Query, Results, RowOpen, RowRange, ServiceReply, Source, TrayRequest,
 };
 use core_protocol::peer::{PeerInfo, PeerPolicy};
 
+use crate::peers::Limits;
 use crate::plugins::{Collect, Collected};
 use crate::requests::{self, Ended, Prepared, Stop};
 use crate::text_search::Looking;
-use crate::{Shared, drives, network, previews};
+use crate::{Shared, copies, drives, network, previews};
 
 /// How long a new connection has to say hello.
 const HELLO_WAIT: Duration = Duration::from_secs(5);
@@ -196,8 +197,10 @@ fn run(
         last: None,
         plugins: None,
         plugin_text: None,
+        peers: None,
         looking: Vec::new(),
         preview: None,
+        copy: None,
         opening: Vec::new(),
         arrived: VecDeque::new(),
         excluded: HashMap::new(),
@@ -209,6 +212,11 @@ fn run(
     }
     drop(conn.preview.take());
     drop(std::mem::take(&mut conn.opening));
+    if let Some((machine, copy)) = conn.copy.take()
+        && !shared.stopping.load(Ordering::SeqCst)
+    {
+        copies::close(shared, &machine, copy);
+    }
     for thread in conn.looking {
         let _ = thread.join();
     }
@@ -224,8 +232,13 @@ struct Conn {
     /// search of the same text (a refresh, another order) does not ask
     /// them again: the window keeps their rows.
     plugin_text: Option<String>,
+    /// The search the paired machines are still answering, and their
+    /// answers.
+    peers: Option<(u64, mpsc::Receiver<net_peer::Answered>)>,
     /// What the window waits for about the file in its preview pane.
     preview: Option<previews::Waiting>,
+    /// The machine whose file is being copied, and the copy's number.
+    copy: Option<(String, u64)>,
     /// The network folders being opened for this window.
     opening: Vec<network::Opening>,
     /// The threads that look files up by their text and that answer for the
@@ -328,6 +341,7 @@ fn talk(
         let mut busy = !waiting.is_empty();
         answer(shared, link, waiting, conn, user)?;
         busy |= pass_plugin_rows(shared, link, conn)?;
+        busy |= pass_peer_rows(shared, link, conn)?;
         match conn.preview.as_ref().map(previews::Waiting::poll) {
             Some(Ok(Some(reply))) => {
                 conn.preview = None;
@@ -355,23 +369,61 @@ fn talk(
     }
 }
 
-/// A search still being answered: by the plugins, by the paired machines,
-/// or by the text of files.
+/// Asks the paired machines for the search `q` in place of the one before,
+/// whose late answers are dropped as they arrive.
+fn ask_peers(
+    shared: &Shared,
+    link: &mut Framed<TrayRequest>,
+    conn: &mut Conn,
+    q: &Query,
+) -> Result<(), ProtocolError> {
+    let limits = Limits::of(&shared.settings().settings);
+    conn.peers = shared.peers.ask(q, limits.rows).map(|rx| (q.id, rx));
+    if conn.peers.is_none() {
+        link.send(&ServiceReply::AllDone { query: q.id })?;
+    }
+    Ok(())
+}
+
+/// Passes on the paired machines' answers: each answers once, or not at
+/// all; `AllDone` once all have or are out of time. Whether anything was
+/// sent.
+fn pass_peer_rows(
+    shared: &Shared,
+    link: &mut Framed<TrayRequest>,
+    conn: &mut Conn,
+) -> Result<bool, ProtocolError> {
+    let mut sent = false;
+    while let Some((query, rx)) = &conn.peers {
+        let query = *query;
+        match rx.try_recv() {
+            Ok(a) => {
+                shared.peers.note_text(&a.machine, a.text);
+                link.send(&ServiceReply::Results(requests::peer_results(query, a)))?;
+            }
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                conn.peers = None;
+                link.send(&ServiceReply::AllDone { query })?;
+            }
+        }
+        sent = true;
+    }
+    Ok(sent)
+}
+
+/// A search still being answered: by the plugins, or by the text of files.
 struct Waiting {
     query: u64,
     text: String,
     /// The plugins' part; `None` when no plugin answers searches.
     collect: Option<Collect>,
-    /// The paired machines' answers; `None` when there is none to ask or
-    /// all have answered or were given up.
-    peers: Option<mpsc::Receiver<net_peer::Answered>>,
     /// The look-up by the text of files, and the rows asked for.
     found: Option<(Looking, RowRange)>,
 }
 
 impl Waiting {
-    /// Tells the plugins the search is over. The machines' answers are
-    /// dropped as they arrive.
+    /// Tells the plugins the search is over.
     fn cancel(self, shared: &Shared) {
         if let Some(c) = self.collect {
             c.cancel(&shared.plugins);
@@ -421,25 +473,6 @@ fn pass_plugin_rows(
         }
         sent = true;
     }
-    // Paired machines: each answers once, or not at all.
-    while let Some(rx) = &w.peers {
-        match rx.try_recv() {
-            Ok(a) => {
-                shared.peers.note_text(&a.machine, a.text);
-                let source = Source::Peer {
-                    machine: a.machine.clone(),
-                };
-                link.send(&ServiceReply::Results(requests::peer_results(w.query, a)))?;
-                link.send(&ServiceReply::SourceDone {
-                    query: w.query,
-                    source,
-                })?;
-                sent = true;
-            }
-            Err(mpsc::TryRecvError::Empty) => break,
-            Err(mpsc::TryRecvError::Disconnected) => w.peers = None,
-        }
-    }
     for c in got {
         match c {
             Collected::Rows {
@@ -465,7 +498,7 @@ fn pass_plugin_rows(
             })?,
         }
     }
-    if w.collect.as_ref().is_none_or(Collect::is_over) && w.peers.is_none() && w.found.is_none() {
+    if w.collect.as_ref().is_none_or(Collect::is_over) && w.found.is_none() {
         let query = w.query;
         conn.plugins = None;
         link.send(&ServiceReply::AllDone { query })?;
@@ -494,18 +527,12 @@ fn ask_plugins(
             query: q.id,
             text: q.text.clone(),
             collect: None,
-            peers: None,
             found,
         });
         return true;
     }
-    // The paired machines are asked on every search, also one of the same
-    // text: their rows follow its filters and order, and who is paired
-    // and ticked now.
-    let peers = shared.peers.ask(q);
     if let Some(w) = conn.plugins.as_mut().filter(|w| w.text == q.text) {
         w.query = q.id;
-        w.peers = peers;
         w.found = found;
         return true;
     }
@@ -518,7 +545,7 @@ fn ask_plugins(
             .search(&q.text)
             .map(|search| Collect { search })
     };
-    if collect.is_none() && peers.is_none() && found.is_none() {
+    if collect.is_none() && found.is_none() {
         return false;
     }
     if collect.is_some() {
@@ -528,7 +555,6 @@ fn ask_plugins(
         query: q.id,
         text: q.text.clone(),
         collect,
-        peers,
         found,
     });
     true
@@ -553,6 +579,9 @@ fn answer(
     let newest = waiting
         .iter()
         .rposition(|m| matches!(m, TrayRequest::Query(_)));
+    let newest_peers = waiting
+        .iter()
+        .rposition(|m| matches!(m, TrayRequest::AskPeers(_)));
     let newest_text = newest.and_then(|i| match &waiting[i] {
         TrayRequest::Query(q) if !cancelled.contains(&q.id) && q.rows.start == 0 => {
             Some(q.text.as_str())
@@ -642,9 +671,38 @@ fn answer(
                     link.send(&ServiceReply::AllDone { query })?;
                 }
             }
-            TrayRequest::Cancel { .. } => {}
+            TrayRequest::Cancel { query } => {
+                if conn.peers.as_ref().is_some_and(|(q, _)| *q == query) {
+                    conn.peers = None;
+                    link.send(&ServiceReply::AllDone { query })?;
+                }
+            }
+            TrayRequest::AskPeers(q) => {
+                if Some(i) == newest_peers && !cancelled.contains(&q.id) {
+                    ask_peers(shared, link, conn, &q)?;
+                } else {
+                    link.send(&ServiceReply::AllDone { query: q.id })?;
+                }
+            }
             TrayRequest::StopPreview { id } => {
                 conn.preview = conn.preview.take().filter(|p| !p.is(id));
+            }
+            TrayRequest::File {
+                id,
+                machine,
+                copy,
+                ask,
+            } => {
+                let of = (machine, copy);
+                let closes = matches!(ask, FileAsk::Close);
+                let reply = while_reading(&shared.stopping, link, &mut conn.arrived, id, |stop| {
+                    copies::ask(shared, &of.0, copy, ask, stop)
+                });
+                // Known before the reply is sent: the connection may be
+                // gone by then.
+                let over = closes || matches!(reply, Ok(FileReply::Refused(_)));
+                conn.copy = (!over).then_some(of);
+                link.send(&ServiceReply::File { id, reply: reply? })?;
             }
             asked @ (TrayRequest::PreviewText { .. }
             | TrayRequest::PreviewPage { .. }

@@ -48,7 +48,7 @@ fn size(bytes: u64) -> String {
 }
 
 /// The window's settings files, and the service's.
-const WINDOW: &[&str] = &["window", "actions", "history", "searches"];
+const WINDOW: &[&str] = &["window", "actions", "history", "searches", "copies"];
 const SERVICE: &[&str] = &["service"];
 
 /// Whether it is one of the files `own` of a settings folder: `window.toml`
@@ -148,6 +148,7 @@ mod tests {
             "actions.toml.new",
             "history.toml.bad",
             "searches.toml.bad2",
+            "copies.toml",
         ] {
             assert!(is_own_file(own, WINDOW), "{own}");
         }

@@ -35,8 +35,9 @@ impl Window {
         if !self.model.searching() {
             return None;
         }
-        let (row, machine) = match &self.peer_focus {
-            Some((machine, row)) => (row.clone(), Some(machine.clone())),
+        let peers = &self.model.peers;
+        let (row, machine) = match peers.selection.focus().and_then(|i| peers.get(i)) {
+            Some((machine, row)) => (row.clone(), Some(machine.to_owned())),
             None => {
                 let i = self.selection.focus()?;
                 match self.model.row(i) {

@@ -18,6 +18,8 @@ pub(crate) struct Peer {
     pub key: Key,
     /// "Include in search".
     pub on: bool,
+    /// "Allow copying files": it may read files of this machine's index.
+    pub files: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -32,6 +34,8 @@ struct TextPeer {
     name: String,
     key: String,
     on: bool,
+    #[serde(default)]
+    files: bool,
 }
 
 pub(crate) struct Store {
@@ -59,6 +63,7 @@ fn read(text: &str) -> io::Result<Vec<Peer>> {
             name: p.name,
             key,
             on: p.on,
+            files: p.files,
         });
     }
     Ok(peers)
@@ -72,6 +77,7 @@ fn write(peers: &[Peer]) -> io::Result<String> {
                 name: p.name.clone(),
                 key: to_hex(&p.key),
                 on: p.on,
+                files: p.files,
             })
             .collect(),
     };
@@ -103,7 +109,7 @@ impl Store {
         self.peers.iter().find(|p| p.name == name)
     }
 
-    /// Pairs a machine, on. One of the same name or key is replaced.
+    /// Pairs a machine, on and without files. One of the same name or key is replaced.
     pub fn add(&mut self, name: &str, key: &Key) -> io::Result<()> {
         if !plain_name(name) {
             return Err(invalid("a machine's name"));
@@ -114,6 +120,7 @@ impl Store {
             name: name.to_owned(),
             key: *key,
             on: true,
+            files: false,
         });
         self.replace(next)
     }
@@ -129,13 +136,13 @@ impl Store {
         Ok(was)
     }
 
-    /// Whether the machine is paired.
-    pub fn set_on(&mut self, name: &str, on: bool) -> io::Result<bool> {
+    /// Changes what is kept of a machine. Whether it is paired.
+    pub fn change(&mut self, name: &str, change: impl FnOnce(&mut Peer)) -> io::Result<bool> {
         let mut next = self.peers.clone();
         let Some(p) = next.iter_mut().find(|p| p.name == name) else {
             return Ok(false);
         };
-        p.on = on;
+        change(p);
         self.replace(next)?;
         Ok(true)
     }
@@ -164,14 +171,23 @@ mod tests {
             name: name.into(),
             key: [byte; 32],
             on,
+            files: false,
         }
     }
 
     #[test]
     fn the_written_text_reads_back_the_same() {
-        let peers = vec![peer("desk", 1, true), peer("laptop", 2, false)];
+        let mut peers = vec![peer("desk", 1, true), peer("laptop", 2, false)];
+        peers[1].files = true;
         assert_eq!(read(&write(&peers).unwrap()).unwrap(), peers);
         assert!(read("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn copying_is_off_unless_the_list_says_on() {
+        let key = "ab".repeat(32);
+        let text = format!("[[peers]]\nname = \"desk\"\nkey = \"{key}\"\non = true\n");
+        assert!(!read(&text).unwrap()[0].files);
     }
 
     #[test]

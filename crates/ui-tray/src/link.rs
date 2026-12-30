@@ -258,7 +258,7 @@ pub const NOT_RUNNING: &str = "The CenterSearch service is not running. Waiting 
 /// Connects, checks who answers, and says hello. The error is the reason
 /// for the user: the service not running, the connection refused by the
 /// system, or the service refusing this window are told apart.
-fn connect(name: &str) -> Result<Framed<ServiceReply>, String> {
+pub(crate) fn connect(name: &str) -> Result<Framed<ServiceReply>, String> {
     use std::io::ErrorKind;
     let conn = channel::connect(name).map_err(|e| match e.kind() {
         ErrorKind::NotFound | ErrorKind::ConnectionRefused => NOT_RUNNING.to_owned(),

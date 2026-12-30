@@ -12,6 +12,7 @@ publish.workspace = true
 centersearch-tests = { path = ".." }
 channel.workspace = true
 core-protocol.workspace = true
+ui-tray = { path = "../../crates/ui-tray" }
 
 [lints]
 workspace = true

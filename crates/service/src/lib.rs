@@ -6,6 +6,7 @@
 //! program in a release, the tests directly.
 
 pub mod check;
+mod copies;
 mod drives;
 pub mod folders;
 mod images;
@@ -234,6 +235,7 @@ pub(crate) struct Shared {
     /// the settings, never after them.
     pub images: images::Images,
     pub previews: previews::Previews,
+    pub copies: copies::Copies,
     /// `index.csx` could be neither read nor set aside: it is not written
     /// over.
     pub index_unread: AtomicBool,
@@ -362,6 +364,13 @@ impl Service {
             env!("CARGO_PKG_VERSION")
         ));
 
+        if let Err(e) = copies::empty_opened(&folders.data) {
+            log.warn(format!(
+                "files opened from paired machines were not all deleted: {}",
+                e.kind()
+            ));
+        }
+
         let (mut settings, how) = SettingsFile::load(&folders.settings_file());
         let sources_known = !matches!(how, settings::Loaded::Damaged(_));
         match how {
@@ -442,6 +451,7 @@ impl Service {
         let shared = Arc::new(Shared {
             images,
             previews: previews::Previews::default(),
+            copies: copies::Copies::default(),
             index_unread: AtomicBool::new(index_unread),
             preview_program: plugin_config.preview,
             index,

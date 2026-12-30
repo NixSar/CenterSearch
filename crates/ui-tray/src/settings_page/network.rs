@@ -2,7 +2,8 @@
 //! computers found on the network.
 
 use core_protocol::message::{
-    LastPairing, MAX_PAIRING_CODE, MachineStatus, PeersStatus, pairing_code_text,
+    LastPairing, MAX_PAIRING_CODE, MachineStatus, PEER_ROWS, PEERS_MOST, PeersStatus,
+    pairing_code_text,
 };
 use eframe::egui;
 use ui_tray::secret_text::SecretText;
@@ -14,6 +15,7 @@ use super::{NETWORK, between, line};
 use crate::Window;
 
 const SHARE: &str = "Share search with paired computers";
+const ROWS: &str = "Results from each computer";
 const THIS: &str = "This computer";
 /// The widest a computer's name is shown.
 const NAME: f32 = 300.0;
@@ -47,6 +49,9 @@ impl Window {
                     let why = format!("Sharing could not be started: {}.", peers.problem);
                     say::error(ui, &why);
                 }
+                if peers.on {
+                    s.peer_limits(ui, &peers);
+                }
             });
             if !peers.on || peers.name.is_empty() {
                 return;
@@ -63,7 +68,7 @@ impl Window {
                     ui.label("No computers are paired.");
                     return;
                 }
-                let columns = ["Computer", "Finds", "Status", "", ""];
+                let columns = ["Computer", "Finds", "Status", "", "", ""];
                 let mut table = Table::new(ui, "paired", &columns);
                 for m in &paired {
                     s.paired_computer(ui, &mut table, m);
@@ -86,6 +91,31 @@ impl Window {
                 }
             });
         });
+    }
+
+    /// How many computers may be paired and how many results each gives.
+    fn peer_limits(&mut self, ui: &mut egui::Ui, peers: &PeersStatus) {
+        let now = (peers.most, peers.rows);
+        // Kept here while it is dragged or typed, sent once that is over.
+        let (mut most, mut rows) = self.limit_edits.unwrap_or(now);
+        let number = |s: &mut Self, ui: &mut egui::Ui, label, v: &mut u32, range| {
+            let r = s.row(ui, NETWORK, label, |_, ui| {
+                ui.add(egui::DragValue::new(v).range(range))
+            });
+            r.dragged() || r.has_focus()
+        };
+        let mut edited = number(self, ui, "Paired computers, at most", &mut most, PEERS_MOST);
+        edited |= number(self, ui, ROWS, &mut rows, PEER_ROWS);
+        if edited {
+            self.limit_edits = Some((most, rows));
+            return;
+        }
+        self.limit_edits = None;
+        if (most, rows) != now {
+            self.asks_at(ROWS);
+            self.model.set_peer_limits(most, rows);
+        }
+        self.refusal(ui, ROWS);
     }
 
     /// Windows' firewall keeps paired computers out until they are allowed.
@@ -169,6 +199,15 @@ impl Window {
                     ),
                 );
             }
+            LastPairing::Full { machine } => {
+                say::error(
+                    ui,
+                    &format!(
+                        "{machine} was not paired: the limit of paired computers is reached. \
+                         Raise the limit or unpair a computer."
+                    ),
+                );
+            }
         }
         self.refusal(ui, THIS);
     }
@@ -188,6 +227,14 @@ impl Window {
                 if self.tick(ui, NETWORK, &mut search, label).changed() {
                     self.asks_at(&m.name);
                     self.model.set_machine_on(&m.name, search);
+                }
+            });
+            row.cell(ui, |ui| {
+                let mut files = m.files;
+                let label = "Allow copying files";
+                if self.tick(ui, NETWORK, &mut files, label).changed() {
+                    self.asks_at(&m.name);
+                    self.model.set_machine_files(&m.name, files);
                 }
             });
             row.cell(ui, |ui| {

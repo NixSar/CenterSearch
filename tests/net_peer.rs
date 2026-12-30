@@ -44,6 +44,7 @@ fn answers(n: usize) -> Answer {
             total: n as u64,
             rows: rows(n),
             text: false,
+            files: false,
         })
     })
 }
@@ -56,6 +57,7 @@ fn config(folder: PathBuf, name: &str, answer: Answer) -> Config {
         port: 0,
         announce: false,
         idle: Duration::from_secs(60),
+        most: 10,
         answer,
     }
 }
@@ -77,8 +79,13 @@ fn pair(a: &Node, b: &Node) {
 }
 
 fn search() -> PeerRequest {
+    search_for(50)
+}
+
+fn search_for(rows: u32) -> PeerRequest {
     PeerRequest::Search {
         id: 7,
+        rows,
         text: "file".into(),
         filters: Vec::new(),
         shortcuts: Vec::new(),
@@ -195,14 +202,44 @@ fn a_wrong_key_at_the_address_is_not_asked() {
 }
 
 #[test]
-fn the_answer_stops_at_200_rows() {
-    let a = node("peer-200", "a", answers(0));
-    let b = node("peer-200", "b", answers(300));
+fn the_answer_stops_at_the_rows_asked_for() {
+    let a = node("peer-asked", "a", answers(0));
+    let b = node("peer-asked", "b", answers(1200));
     pair(&a, &b);
-    let got = ask(&a, LIMIT);
+    for (asked, given) in [(10, 10), (50, 50), (MAX_PEER_ROWS, 1000)] {
+        let rx = a.ask(&search_for(asked), LIMIT).unwrap();
+        let got: Vec<Answered> = rx.iter().collect();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].rows.len(), got[0].total), (given, 1200));
+    }
+}
+
+#[test]
+fn an_answer_with_very_long_paths_is_cut_to_what_one_answer_may_hold() {
+    let long: Answer = Arc::new(|_, req| {
+        let PeerRequest::Search { id, .. } = req else {
+            return None;
+        };
+        let mut rows = rows(1000);
+        for r in &mut rows {
+            r.folder = format!("/{}", "x".repeat(MAX_PATH - 1));
+        }
+        Some(PeerReply::Rows {
+            id: *id,
+            total: 1000,
+            rows,
+            text: false,
+            files: false,
+        })
+    });
+    let a = node("peer-long", "a", answers(0));
+    let b = node("peer-long", "b", long);
+    pair(&a, &b);
+    let rx = a.ask(&search_for(1000), LIMIT).unwrap();
+    let got: Vec<Answered> = rx.iter().collect();
     assert_eq!(got.len(), 1);
-    assert_eq!(got[0].total, 300);
-    assert_eq!(got[0].rows.len(), MAX_PEER_ROWS as usize);
+    assert_eq!(got[0].total, 1000);
+    assert!((200..1000).contains(&got[0].rows.len()));
 }
 
 #[test]
@@ -217,6 +254,7 @@ fn a_silent_machine_is_given_up_after_the_time_limit() {
             total: 0,
             rows: Vec::new(),
             text: false,
+            files: false,
         })
     });
     let a = node("peer-silent", "a", answers(0));
@@ -296,12 +334,12 @@ fn closed(mut s: TcpStream) -> bool {
 }
 
 #[test]
-fn at_most_8_connections_are_taken_and_4_unproven_from_one_address() {
-    let b = node("peer-8", "b", answers(1));
-    // Four machines that proved their keys, each with its kept connection.
-    let proven: Vec<Node> = (0..4)
+fn at_most_64_connections_are_taken_and_4_unproven_from_one_address() {
+    let b = node("peer-64", "b", answers(1));
+    // Sixty machines that proved their keys, each with its kept connection.
+    let proven: Vec<Node> = (0..60)
         .map(|i| {
-            let a = node("peer-8", &format!("a{i}"), answers(0));
+            let a = node("peer-64", &format!("a{i}"), answers(0));
             pair(&a, &b);
             assert_eq!(ask(&a, LIMIT).len(), 1);
             a
@@ -313,12 +351,42 @@ fn at_most_8_connections_are_taken_and_4_unproven_from_one_address() {
         .collect();
     assert!(closed(TcpStream::connect(loopback(&b)).unwrap()));
     assert_eq!(b.counts().refused, 1);
-    // Eight are served now: a ninth, paired or not, is not taken.
-    let late = node("peer-8", "late", answers(0));
+    // Sixty-four are served now: one more, paired or not, is not taken.
+    let late = node("peer-64", "late", answers(0));
     pair(&late, &b);
     assert!(ask(&late, LIMIT).is_empty());
     assert_eq!(b.counts().refused, 2);
     drop((held, proven));
+}
+
+#[test]
+fn thirty_two_machines_all_ask_one_at_the_same_time() {
+    let b = node("peer-32", "b", answers(300));
+    let all: Vec<Node> = (0..32)
+        .map(|i| {
+            let a = node("peer-32", &format!("a{i}"), answers(0));
+            pair(&a, &b);
+            // Each has proven its key: all share one address here.
+            assert_eq!(ask(&a, LIMIT).len(), 1);
+            a
+        })
+        .collect();
+    for _ in 0..5 {
+        thread::scope(|s| {
+            let asked: Vec<_> = all.iter().map(|a| s.spawn(|| ask(a, LIMIT))).collect();
+            for one in asked {
+                let got = one.join().unwrap();
+                assert_eq!(got.len(), 1);
+                assert_eq!((got[0].rows.len(), got[0].total), (50, 300));
+            }
+        });
+    }
+    assert_eq!((b.counts().taken, b.counts().refused), (32, 0));
+    // One asks all the others too.
+    for a in &all {
+        pair(&b, a);
+    }
+    assert_eq!(ask(&b, LIMIT).len(), 32);
 }
 
 #[test]

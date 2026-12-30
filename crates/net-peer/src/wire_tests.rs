@@ -28,6 +28,7 @@ fn linked(expected: Option<Key>, known: bool) -> (io::Result<Session>, io::Resul
 fn request() -> PeerRequest {
     PeerRequest::Search {
         id: 3,
+        rows: 50,
         text: "plan".into(),
         filters: Vec::new(),
         shortcuts: Vec::new(),
@@ -59,6 +60,7 @@ fn large_reply() -> PeerReply {
         total: 200,
         rows: vec![row; 200],
         text: false,
+        files: false,
     }
 }
 

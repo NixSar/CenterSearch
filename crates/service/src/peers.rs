@@ -6,16 +6,18 @@
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
+use std::ops::RangeInclusive;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use core_protocol::message::{
-    Filter, LastPairing, MAX_LABEL, MAX_MACHINES, MAX_PEER_ROWS, MachineStatus, PeerReply,
-    PeerRequest, PeersStatus, Query, RowOpen, RowRange,
+    Filter, LastPairing, MAX_LABEL, MAX_MACHINES, MachineStatus, PEER_ROWS, PEER_ROWS_DEFAULT,
+    PEERS_MOST, PEERS_MOST_DEFAULT, PeerReply, PeerRequest, PeersStatus, Query, RowOpen, RowRange,
 };
 use net_peer::{Answer, Answered, Caller, Key, Node, PairError, PairJob, PairOutcome};
 
+use crate::settings::Settings;
 use crate::{Shared, requests, sys};
 
 /// How the service's node listens and whether it announces itself.
@@ -50,10 +52,14 @@ const PORTS: u16 = 100;
 
 pub(crate) const OFF: &str =
     "Sharing is turned off. Turn it on in Settings > Network on this computer.";
-const NOT_PAIRED: &str = "That computer is not paired. Pair it in Settings > Network.";
+pub(crate) const NOT_PAIRED: &str = "That computer is not paired. Pair it in Settings > Network.";
 pub(crate) const NOT_THERE: &str = "That computer is not on the network. CenterSearch must be \
      running there, with sharing turned on.";
 pub(crate) const NO_ANSWER: &str = "That computer did not answer. Try again.";
+const FULL: &str = "No more computers can be paired: the limit in Settings > Network is \
+     reached. Raise the limit or unpair a computer.";
+const THEY_ARE_FULL: &str = "The other computer can't be paired with more computers: the limit \
+     in its Settings > Network is reached. Raise the limit there or unpair a computer there.";
 const NOT_TAKEN: &str = "The other computer did not accept this password or key file. Use the one set up there. After a wrong one, wait up to a minute before the next try.";
 /// A machine whose password or key file did not open waits this long
 /// before its next one is looked at, and twice as long after each further
@@ -77,14 +83,15 @@ const KEY_LIMIT: Duration = Duration::from_secs(30);
 /// gave this computer's password or key file ([`PeerRequest::TextKey`]);
 /// any other gets what matches by name and nothing of the text.
 fn answer(shared: &Shared, caller: &Caller, req: &PeerRequest) -> Option<PeerReply> {
-    let (id, text, filters, shortcuts, sort) = match req {
+    let (id, wanted, text, filters, shortcuts, sort) = match req {
         PeerRequest::Search {
             id,
+            rows,
             text,
             filters,
             shortcuts,
             sort,
-        } => (id, text, filters, shortcuts, sort),
+        } => (id, *rows, text, filters, shortcuts, sort),
         PeerRequest::TextKey {
             id,
             password,
@@ -104,6 +111,10 @@ fn answer(shared: &Shared, caller: &Caller, req: &PeerRequest) -> Option<PeerRep
         | PeerRequest::StopPreview { .. } => {
             return crate::previews::answer_peer(shared, caller, req);
         }
+        PeerRequest::File { id, copy, ask } => {
+            let reply = crate::copies::answer(shared, caller, *copy, ask);
+            return Some(PeerReply::File { id: *id, reply });
+        }
     };
     let with_text = shared.peers.gives_text(&caller.key);
     let q = Query {
@@ -114,7 +125,7 @@ fn answer(shared: &Shared, caller: &Caller, req: &PeerRequest) -> Option<PeerRep
         sort: *sort,
         rows: RowRange {
             start: 0,
-            end: MAX_PEER_ROWS,
+            end: wanted,
         },
         include_offline: false,
     };
@@ -131,6 +142,7 @@ fn answer(shared: &Shared, caller: &Caller, req: &PeerRequest) -> Option<PeerRep
         id: *id,
         total: found.total,
         text: with_text,
+        files: caller.may_copy(),
         rows,
     })
 }
@@ -162,6 +174,46 @@ pub(crate) fn set_on(shared: &Shared, on: bool) -> Result<(), String> {
     saved.map_err(|e| format!("The setting could not be saved: {e}. Check the free space on its drive, then try again."))
 }
 
+/// The two limits of Settings > Network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// Paired machines, at most.
+    pub most: u32,
+    /// Rows asked of each.
+    pub rows: u32,
+}
+
+impl Limits {
+    /// The settings', each within its range whatever the file says.
+    pub fn of(s: &Settings) -> Self {
+        let within = |v: Option<u32>, range: RangeInclusive<u32>, default| {
+            v.unwrap_or(default).clamp(*range.start(), *range.end())
+        };
+        Self {
+            most: within(s.peers_max, PEERS_MOST, PEERS_MOST_DEFAULT),
+            rows: within(s.peer_rows, PEER_ROWS, PEER_ROWS_DEFAULT),
+        }
+    }
+}
+
+/// Settings > Network > "Paired computers, at most" and "Results from each
+/// computer". Machines paired already stay.
+pub(crate) fn set_limits(shared: &Shared, limits: Limits) -> Result<(), String> {
+    let saved = {
+        let mut s = shared.settings();
+        if !s.is_writable() {
+            return Err(s.not_writable());
+        }
+        s.change(|s| {
+            s.peers_max = Some(limits.most);
+            s.peer_rows = Some(limits.rows);
+        })
+    };
+    saved.map_err(|e| format!("The setting could not be saved: {e}. Check the free space on its drive, then try again."))?;
+    shared.peers.with_node(|n| n.set_most(limits.most));
+    Ok(())
+}
+
 /// Carries out a change on the running node; `Ok(false)` from it means
 /// the machine is not paired.
 fn change(shared: &Shared, f: impl FnOnce(&Node) -> std::io::Result<bool>) -> Result<(), String> {
@@ -184,6 +236,7 @@ pub(crate) fn unpair(shared: &Shared, machine: &str) -> Result<(), String> {
     {
         shared.peers.forget_machine(machine, &key);
         shared.previews.end_for(machine);
+        shared.copies.end_for(&key);
     }
     done
 }
@@ -231,12 +284,25 @@ pub(crate) fn set_machine_on(shared: &Shared, machine: &str, on: bool) -> Result
     change(shared, |n| n.set_on(machine, on))
 }
 
+/// "Allow copying files". Turned off, what the machine copies ends.
+pub(crate) fn set_machine_files(shared: &Shared, machine: &str, on: bool) -> Result<(), String> {
+    change(shared, |n| n.set_files(machine, on))?;
+    if !on && let Some(key) = shared.peers.with_node(|n| n.key_of(machine)).flatten() {
+        shared.copies.end_for(&key);
+    }
+    Ok(())
+}
+
 /// "Show pairing code": a new code shows on this machine.
 pub(crate) fn show_code(shared: &Shared) -> Result<(), String> {
-    match shared.peers.with_node(Node::show_code) {
+    let shown = shared
+        .peers
+        .with_node(|n| (!n.is_full()).then(|| n.show_code()));
+    match shown {
         None => Err(OFF.into()),
-        Some(Ok(_)) => Ok(()),
-        Some(Err(e)) => Err(format!("A pairing code could not be made: {e}. Try again.")),
+        Some(None) => Err(FULL.into()),
+        Some(Some(Ok(_))) => Ok(()),
+        Some(Some(Err(e))) => Err(format!("A pairing code could not be made: {e}. Try again.")),
     }
 }
 
@@ -260,6 +326,8 @@ pub(crate) fn pair_with(shared: &Shared, machine: &str, code: &str) -> Result<()
         PairError::NameTaken => {
             "A computer with this name is already paired. Unpair it, then pair again.".into()
         }
+        PairError::Full => FULL.into(),
+        PairError::TheyAreFull => THEY_ARE_FULL.into(),
         PairError::NotSaved(e) => format!("The paired computers could not be saved: {e}. Check the free space on its drive, then try again."),
     })
 }
@@ -492,6 +560,11 @@ impl Peers {
         }
     }
 
+    /// The service this belongs to, for a thread that must not keep it.
+    pub fn owner(&self) -> Weak<Shared> {
+        self.shared.get().cloned().unwrap_or_default()
+    }
+
     fn problem(&self) -> MutexGuard<'_, String> {
         self.problem.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -508,12 +581,15 @@ impl Peers {
     fn start_node(&self, shared: &Shared) -> std::io::Result<()> {
         // Read before the node's lock: the settings' lock is never taken
         // while it is held.
-        let kept = shared.settings().settings.peer_port;
+        let (kept, limits) = {
+            let s = shared.settings();
+            (s.settings.peer_port, Limits::of(&s.settings))
+        };
         let mut node = self.node();
         if node.is_some() {
             return Ok(());
         }
-        let weak = self.shared.get().cloned().unwrap_or_default();
+        let weak = self.owner();
         let answer: Answer = Arc::new(move |caller, req| {
             let shared = weak.upgrade()?;
             answer(&shared, caller, req)
@@ -526,6 +602,7 @@ impl Peers {
                 port,
                 announce: self.config.announce,
                 idle: net_peer::IDLE,
+                most: limits.most,
                 answer: answer.clone(),
             })
         };
@@ -552,6 +629,7 @@ impl Peers {
     /// Stops the node, if it runs, and logs what it counted.
     pub fn stop(&self, shared: &Shared) {
         shared.previews.end_all();
+        shared.copies.end_all();
         self.problem().clear();
         if let Some(node) = self.node().take() {
             let c = node.counts();
@@ -564,12 +642,15 @@ impl Peers {
     }
 
     /// For Settings > Network.
-    pub fn status(&self, on: bool) -> PeersStatus {
+    pub fn status(&self, on: bool, limits: Limits) -> PeersStatus {
         let taken_by = self.text().taken_by.clone();
         let node = self.node();
+        let Limits { most, rows } = limits;
         let Some(node) = node.as_ref() else {
             return PeersStatus {
                 on,
+                most,
+                rows,
                 problem: self.problem().clone(),
                 ..PeersStatus::default()
             };
@@ -577,6 +658,8 @@ impl Peers {
         let pairing = node.pairing();
         PeersStatus {
             on,
+            most,
+            rows,
             problem: String::new(),
             name: self.name.clone(),
             code: pairing.code.unwrap_or_default(),
@@ -586,6 +669,7 @@ impl Peers {
                 Some(PairOutcome::NoMatch) => LastPairing::NoMatch,
                 Some(PairOutcome::Paired(machine)) => LastPairing::Paired { machine },
                 Some(PairOutcome::NameTaken(machine)) => LastPairing::NameTaken { machine },
+                Some(PairOutcome::Full(machine)) => LastPairing::Full { machine },
             },
             machines: node
                 .machines()
@@ -597,6 +681,7 @@ impl Peers {
                     online: m.online,
                     on: m.on,
                     text: m.paired && taken_by.contains(&m.name),
+                    files: m.files,
                     name: m.name,
                 })
                 .collect(),
@@ -606,9 +691,10 @@ impl Peers {
     /// Asks the paired machines for the search `q`; `None` when there is
     /// none to ask. The search's filter by kind of source is this
     /// machine's business, so it is not passed on.
-    pub fn ask(&self, q: &Query) -> Option<Receiver<Answered>> {
+    pub fn ask(&self, q: &Query, rows: u32) -> Option<Receiver<Answered>> {
         let req = PeerRequest::Search {
             id: q.id,
+            rows,
             text: q.text.clone(),
             filters: q
                 .filters
@@ -639,6 +725,22 @@ mod tests {
         assert_eq!(shown_name("desk", ""), "desk");
         assert_eq!(shown_name("", "\u{7}"), "CenterSearch");
         assert!(shown_name(&"é".repeat(200), "a").len() <= MAX_LABEL);
+    }
+
+    #[test]
+    fn the_limits_stay_within_their_ranges_whatever_the_file_says() {
+        let of = |peers_max, peer_rows| {
+            let l = Limits::of(&Settings {
+                peers_max,
+                peer_rows,
+                ..Settings::default()
+            });
+            (l.most, l.rows)
+        };
+        assert_eq!(of(None, None), (10, 50));
+        assert_eq!(of(Some(3), Some(20)), (3, 20));
+        assert_eq!(of(Some(0), Some(0)), (1, 10));
+        assert_eq!(of(Some(900), Some(90_000)), (32, 1000));
     }
 
     #[test]

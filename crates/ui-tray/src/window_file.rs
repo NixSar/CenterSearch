@@ -36,6 +36,9 @@ pub struct WindowFile {
     pub scale: f32,
     /// Column widths, shares of the row.
     pub columns: [f32; 4],
+    /// The same of the paired computers' table.
+    #[serde(deserialize_with = "peer_columns")]
+    pub peer_columns: [f32; 5],
     pub sort: SortKey,
     pub descending: bool,
     /// The window opens with the saved size and place; otherwise centered.
@@ -117,6 +120,13 @@ fn history_width<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
     width_in(d, HISTORY_WIDTH)
 }
 
+fn peer_columns<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; 5], D::Error> {
+    let widths: Option<[f32; 5]> = toml::Value::deserialize(d)?.try_into().ok();
+    Ok(widths
+        .filter(|w| columns::valid(w))
+        .unwrap_or(columns::PEER_DEFAULT))
+}
+
 fn volume<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
     let volume: Option<f32> = toml::Value::deserialize(d)?.try_into().ok();
     Ok(volume.filter(|v| (0.0..=1.0).contains(v)).unwrap_or(1.0))
@@ -137,6 +147,7 @@ impl Default for WindowFile {
             position: None,
             scale: 1.0,
             columns: columns::DEFAULT,
+            peer_columns: columns::PEER_DEFAULT,
             sort: SortKey::Relevance,
             descending: false,
             remember: true,
@@ -267,6 +278,7 @@ mod tests {
             position: Some([-1500.0, 40.0]),
             scale: 1.5,
             columns: [0.4, 0.3, 0.1, 0.2],
+            peer_columns: [0.3, 0.3, 0.1, 0.1, 0.2],
             sort: SortKey::Size,
             descending: true,
             remember: false,
@@ -311,6 +323,15 @@ mod tests {
                 (false, PREVIEW_WIDTH[1]),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn widths_of_the_paired_table_that_cannot_be_used_leave_the_rest() {
+        for text in ["peer_columns = [0.9, 0.9]", "peer_columns = \"x\""] {
+            let f = parse(&format!("sort = \"Name\"\n{text}")).unwrap();
+            assert_eq!(f.peer_columns, columns::PEER_DEFAULT, "{text}");
+            assert_eq!(f.sort, SortKey::Name);
         }
     }
 

@@ -721,6 +721,7 @@ dependencies = [
  "redb",
  "serde",
  "service",
+ "sha2",
  "test-folders",
  "ui-tray",
 ]
@@ -2420,6 +2421,7 @@ dependencies = [
  "centersearch-tests",
  "channel",
  "core-protocol",
+ "ui-tray",
 ]
 
 [[package]]
@@ -4767,6 +4769,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "serde",
+ "sha2",
  "test-folders",
  "toml",
  "trash",

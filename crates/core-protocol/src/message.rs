@@ -262,6 +262,33 @@ pub enum TrayRequest {
         /// Set when the file was found by its text.
         search: Option<SearchText>,
     },
+    /// Settings > Network > "Paired computers, at most" ([`PEERS_MOST`])
+    /// and "Results from each computer" ([`PEER_ROWS`]).
+    SetPeerLimits {
+        id: RequestId,
+        machines: u32,
+        rows: u32,
+    },
+    /// The first rows of a search from the paired machines, with an id and
+    /// an order of its own. Answered with one [`Results`] for each machine
+    /// that answers ([`Source::Peer`]) and [`ServiceReply::AllDone`]. A
+    /// newer one takes its place.
+    AskPeers(Query),
+    /// Settings > Network > a paired computer's "Allow copying files".
+    SetMachineFiles {
+        id: RequestId,
+        machine: String,
+        on: bool,
+    },
+    /// Asks a paired machine about a copy of one of its files, as
+    /// [`PeerRequest::File`]. Answered with [`ServiceReply::File`]; nothing
+    /// else is answered on the connection until then.
+    File {
+        id: RequestId,
+        machine: String,
+        copy: u64,
+        ask: FileAsk,
+    },
 }
 
 /// What was typed in the search box, with the saved searches it uses.
@@ -557,6 +584,10 @@ pub enum ServiceReply {
         id: RequestId,
         text: FileText,
     },
+    File {
+        id: RequestId,
+        reply: FileReply,
+    },
 }
 
 /// The room on the drive that holds the index and the text plugins read.
@@ -604,10 +635,14 @@ pub struct Status {
 
 /// Other CenterSearch machines on the local network, for Settings >
 /// Network.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct PeersStatus {
     /// "Share search with paired computers".
     pub on: bool,
+    /// "Paired computers, at most" ([`PEERS_MOST`]).
+    pub most: u32,
+    /// "Results from each computer" ([`PEER_ROWS`]).
+    pub rows: u32,
     /// Why sharing is on and could not be started; empty while it runs.
     pub problem: String,
     /// This machine's name, as the others see it; empty while off.
@@ -623,6 +658,22 @@ pub struct PeersStatus {
     pub last_pairing: LastPairing,
 }
 
+impl Default for PeersStatus {
+    fn default() -> Self {
+        Self {
+            on: false,
+            most: PEERS_MOST_DEFAULT,
+            rows: PEER_ROWS_DEFAULT,
+            problem: String::new(),
+            name: String::new(),
+            machines: Vec::new(),
+            code: String::new(),
+            code_seconds: 0,
+            last_pairing: LastPairing::None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub enum LastPairing {
     /// No code was tried since the last one was shown.
@@ -634,6 +685,9 @@ pub enum LastPairing {
     NoMatch,
     /// The code matched, but a machine of this name is paired already.
     NameTaken { machine: String },
+    /// The code matched, but as many machines as the setting allows are
+    /// paired.
+    Full { machine: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -647,6 +701,8 @@ pub struct MachineStatus {
     /// The machine took this computer's password or key file for what
     /// its plugins keep: its answers hold files found by their text.
     pub text: bool,
+    /// "Allow copying files": the machine may read files of this one.
+    pub files: bool,
 }
 
 /// Machines listed in one status answer, at most.
@@ -658,13 +714,19 @@ pub const MAX_MACHINES: usize = 256;
 
 /// The version of the messages two machines exchange. Sent before
 /// anything else; a machine of another version is not answered.
-pub const PEER_PROTOCOL_VERSION: u8 = 8;
+pub const PEER_PROTOCOL_VERSION: u8 = 9;
 /// Rows one machine gives for one search, at most.
-pub const MAX_PEER_ROWS: u32 = 200;
+pub const MAX_PEER_ROWS: u32 = 1000;
+/// Settings > Network > "Paired computers, at most".
+pub const PEERS_MOST: std::ops::RangeInclusive<u32> = 1..=32;
+pub const PEERS_MOST_DEFAULT: u32 = 10;
+/// Settings > Network > "Results from each computer".
+pub const PEER_ROWS: std::ops::RangeInclusive<u32> = 10..=MAX_PEER_ROWS;
+pub const PEER_ROWS_DEFAULT: u32 = 50;
 /// A machine's search: the text with its saved searches and filters.
 pub const MAX_PEER_REQUEST_FRAME: usize = 64 * 1024;
-/// A machine's answer: [`MAX_PEER_ROWS`] rows at the longest name and
-/// folder fit under it.
+/// A machine's answer: rows whose names and folders do not fit under it
+/// are left out.
 pub const MAX_PEER_REPLY_FRAME: usize = 8 * 1024 * 1024;
 
 /// What a machine asks a paired machine.
@@ -674,6 +736,8 @@ pub enum PeerRequest {
     /// ([`Query`]). Answered with [`PeerReply::Rows`].
     Search {
         id: RequestId,
+        /// How many rows are wanted, [`MAX_PEER_ROWS`] at most.
+        rows: u32,
         text: String,
         filters: Vec<Filter>,
         shortcuts: Vec<Shortcut>,
@@ -709,6 +773,53 @@ pub enum PeerRequest {
         part: Option<u32>,
         search: Option<SearchText>,
     },
+    /// Reads a file for a copy. A machine has one copy at a time: opening
+    /// a file ends the one before. Answered with [`PeerReply::File`].
+    File {
+        id: RequestId,
+        copy: u64,
+        ask: FileAsk,
+    },
+}
+
+/// Below the service's data folder: the files opened from paired machines.
+/// The window puts them there, the service empties it when it starts.
+pub const OPENED_FOLDER: &str = "opened";
+
+/// Bytes of a file sent at a time, at most.
+pub const MAX_FILE_PIECE: usize = 1024 * 1024;
+
+/// What is asked about a copy of a paired machine's file. `copy`, beside
+/// it, is a number the asking machine makes for each copy.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum FileAsk {
+    /// Answered with [`FileReply::Opened`].
+    Open { path: String },
+    /// The bytes from `offset` on: the end of the piece before, or once
+    /// more its start. Answered with [`FileReply::Piece`].
+    Piece { offset: u64 },
+    /// Answered with [`FileReply::Closed`].
+    Close,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum FileReply {
+    Opened {
+        size: u64,
+        modified: Timestamp,
+    },
+    /// At most [`MAX_FILE_PIECE`] bytes; with the last ones the SHA-256 of
+    /// the whole file.
+    Piece {
+        bytes: Vec<u8>,
+        end: Option<[u8; 32]>,
+    },
+    Closed,
+    /// The copy is over: why, for the user.
+    Refused(String),
+    /// From the own service only: the machine did not answer, why, for the
+    /// user. It may be asked again.
+    NoAnswer(String),
 }
 
 /// What a key file gives to a key: its hash, 64 bytes. Not shown when a
@@ -746,6 +857,8 @@ pub enum PeerReply {
         /// Files found by their text are among the matches: the asking
         /// machine gave the password or key file.
         text: bool,
+        /// "Allow copying files" is on for the asking machine.
+        files: bool,
     },
     /// Whether what [`PeerRequest::TextKey`] carried opens what this
     /// machine's plugins keep.
@@ -767,6 +880,10 @@ pub enum PeerReply {
     Text {
         id: RequestId,
         text: FileText,
+    },
+    File {
+        id: RequestId,
+        reply: FileReply,
     },
 }
 
@@ -1045,6 +1162,9 @@ pub enum RowOpen {
     /// An `http` or `https` link, opened in the default browser after the
     /// user's click.
     Link(String),
+    /// A file of a paired machine, which lets it be copied here. Set by the
+    /// own service: no machine and no plugin says it.
+    Copy,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -1288,7 +1408,7 @@ impl Validate for TrayRequest {
 
     fn validate(&self) -> Result<(), ProtocolError> {
         match self {
-            Self::Query(q) => q.validate(),
+            Self::Query(q) | Self::AskPeers(q) => q.validate(),
             Self::MoreRows { rows, .. } => row_range(rows),
             Self::Cancel { .. }
             | Self::Status { .. }
@@ -1381,8 +1501,21 @@ impl Validate for TrayRequest {
                 validate::non_empty_text(machine, MAX_LABEL, "machine name")?;
                 validate::non_empty_text(code, MAX_PAIRING_CODE, "pairing code")
             }
-            Self::Unpair { machine, .. } | Self::SetMachineOn { machine, .. } => {
+            Self::Unpair { machine, .. }
+            | Self::SetMachineOn { machine, .. }
+            | Self::SetMachineFiles { machine, .. } => {
                 validate::non_empty_text(machine, MAX_LABEL, "machine name")
+            }
+            Self::File { machine, ask, .. } => {
+                validate::non_empty_text(machine, MAX_LABEL, "machine name")?;
+                ask.validate()
+            }
+            Self::SetPeerLimits { machines, rows, .. } => {
+                if PEERS_MOST.contains(machines) && PEER_ROWS.contains(rows) {
+                    Ok(())
+                } else {
+                    Err(ProtocolError::Invalid("limits of paired machines"))
+                }
             }
             Self::SetExcluded { folders, .. } => excluded(folders),
             Self::SetWithoutPlugins { plugins, .. } => without_plugins(plugins),
@@ -1428,11 +1561,17 @@ impl Validate for PeerRequest {
     fn validate(&self) -> Result<(), ProtocolError> {
         match self {
             Self::Search {
+                rows,
                 text,
                 filters,
                 shortcuts,
                 ..
-            } => search_parts(text, filters, shortcuts),
+            } => {
+                if !(1..=MAX_PEER_ROWS).contains(rows) {
+                    return Err(ProtocolError::Invalid("number of rows"));
+                }
+                search_parts(text, filters, shortcuts)
+            }
             Self::TextKey {
                 password, key_file, ..
             } => {
@@ -1457,6 +1596,7 @@ impl Validate for PeerRequest {
                 validate::non_empty_text(path, MAX_PATH, "file")?;
                 search.iter().try_for_each(Validate::validate)
             }
+            Self::File { ask, .. } => ask.validate(),
         }
     }
 }
@@ -1572,6 +1712,33 @@ impl Validate for PeerReply {
             Self::Preview { preview, .. } => preview.validate(),
             Self::Text { text, .. } => text.validate(),
             Self::Marks { page, .. } => page.validate(),
+            Self::File { reply, .. } => match reply {
+                FileReply::NoAnswer(_) => Err(ProtocolError::Invalid("an answer that is none")),
+                reply => reply.validate(),
+            },
+        }
+    }
+}
+
+impl Validate for FileAsk {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::Open { path } => validate::non_empty_text(path, MAX_PATH, "file"),
+            Self::Piece { .. } | Self::Close => Ok(()),
+        }
+    }
+}
+
+impl Validate for FileReply {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::Opened { .. } | Self::Closed => Ok(()),
+            Self::Piece { bytes, .. } => {
+                validate::count(bytes, MAX_FILE_PIECE, "a piece of a file is too large")
+            }
+            Self::Refused(why) | Self::NoAnswer(why) => {
+                validate::non_empty_text(why, MAX_MESSAGE, "reason")
+            }
         }
     }
 }
@@ -1657,6 +1824,7 @@ impl Validate for ServiceReply {
             Self::PreviewMarks { page, .. } => page.validate(),
             Self::Preview { preview, .. } => preview.validate(),
             Self::Text { text, .. } => text.validate(),
+            Self::File { reply, .. } => reply.validate(),
             Self::Notice(n) => n.validate(),
             Self::QueryError { word, message, .. } => {
                 validate::text(word, MAX_QUERY_TEXT, "word")?;
@@ -1695,8 +1863,9 @@ impl Validate for Status {
         validate::text(&self.peers.problem, MAX_MESSAGE, "reason")?;
         validate::text(&self.peers.name, MAX_LABEL, "machine name")?;
         validate::text(&self.peers.code, 8, "pairing code")?;
-        if let LastPairing::Paired { machine } | LastPairing::NameTaken { machine } =
-            &self.peers.last_pairing
+        if let LastPairing::Paired { machine }
+        | LastPairing::NameTaken { machine }
+        | LastPairing::Full { machine } = &self.peers.last_pairing
         {
             validate::non_empty_text(machine, MAX_LABEL, "machine name")?;
         }
@@ -1852,7 +2021,7 @@ pub fn local_path_ok(p: &str) -> bool {
 
 fn row_open(open: &RowOpen) -> Result<(), ProtocolError> {
     match open {
-        RowOpen::Own | RowOpen::Nothing => Ok(()),
+        RowOpen::Own | RowOpen::Nothing | RowOpen::Copy => Ok(()),
         RowOpen::Path(p) => {
             validate::non_empty_text(p, MAX_PATH, "row path")?;
             if local_path_ok(p) {
@@ -1881,7 +2050,7 @@ impl Validate for PluginRow {
     fn validate(&self) -> Result<(), ProtocolError> {
         validate::non_empty_text(&self.title, MAX_NAME, "row title")?;
         validate::text(&self.detail, MAX_MESSAGE, "row detail")?;
-        if matches!(self.open, RowOpen::Own) {
+        if matches!(self.open, RowOpen::Own | RowOpen::Copy) {
             return Err(ProtocolError::Invalid("plugin row without what it opens"));
         }
         row_open(&self.open)

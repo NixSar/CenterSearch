@@ -452,21 +452,40 @@ fn root_of(shared: &Shared, path: &str) -> Option<String> {
     Some(volumes.into_iter().find(|v| v.id == row.volume)?.root)
 }
 
+/// Why an indexed file is not opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotOpened {
+    /// One of CenterSearch's own files.
+    Own,
+    NotIndexed,
+    Refused(Refused),
+}
+
 /// Opens an indexed file. CenterSearch's own files are given to nobody.
-fn open(shared: &Shared, path: &str) -> Result<hand::Handed, String> {
+pub(crate) fn open_indexed(shared: &Shared, path: &str) -> Result<hand::Handed, NotOpened> {
     let own = own_files::of(shared);
     if own.holds(Path::new(path)) {
-        return Err(OWN_FILE.into());
+        return Err(NotOpened::Own);
     }
-    let root = root_of(shared, path).ok_or(NOT_INDEXED)?;
-    let opened =
-        hand::open_any_size(path, &[root]).map_err(|refused| not_opened(refused).to_owned())?;
+    let root = root_of(shared, path).ok_or(NotOpened::NotIndexed)?;
+    let opened = hand::open_any_size(path, &[root]).map_err(NotOpened::Refused)?;
     // By another path, such as one with a drive letter of its own.
     match crate::sys::real_path(&opened.file) {
-        Ok(real) if own.holds(&real) => Err(OWN_FILE.into()),
+        Ok(real) if own.holds(&real) => Err(NotOpened::Own),
         Ok(_) => Ok(opened),
-        Err(_) => Err(NOT_OPENED.into()),
+        Err(_) => Err(NotOpened::Refused(Refused::Fault)),
     }
+}
+
+fn open(shared: &Shared, path: &str) -> Result<hand::Handed, String> {
+    open_indexed(shared, path).map_err(|why| {
+        let why = match why {
+            NotOpened::Own => OWN_FILE,
+            NotOpened::NotIndexed => NOT_INDEXED,
+            NotOpened::Refused(refused) => not_opened(refused),
+        };
+        why.to_owned()
+    })
 }
 
 /// Why a file could not be opened, for the user.
@@ -760,7 +779,7 @@ pub(crate) fn answer_peer(
             previews.end(machine, *id);
             Some(PeerReply::Stopped { id: *id })
         }
-        PeerRequest::Search { .. } | PeerRequest::TextKey { .. } => None,
+        PeerRequest::Search { .. } | PeerRequest::TextKey { .. } | PeerRequest::File { .. } => None,
     }
 }
 

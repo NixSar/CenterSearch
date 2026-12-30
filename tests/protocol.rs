@@ -413,6 +413,7 @@ fn plugin_messages_out_of_bounds_refused() {
     assert!(refused(&with(&|r| r.title = "t".repeat(MAX_NAME + 1))));
     assert!(refused(&with(&|r| r.detail = "d".repeat(MAX_MESSAGE + 1))));
     assert!(refused(&with(&|r| r.open = RowOpen::Own)));
+    assert!(refused(&with(&|r| r.open = RowOpen::Copy)));
     assert!(refused(&with(&|r| r.open = RowOpen::Path(String::new()))));
     assert!(!refused(&with(
         &|r| r.open = RowOpen::Path(local_path().into())
@@ -898,8 +899,13 @@ fn sample_status() -> Status {
 }
 
 fn peer_search(text: &str) -> PeerRequest {
+    peer_search_for(text, 50)
+}
+
+fn peer_search_for(text: &str, rows: u32) -> PeerRequest {
     PeerRequest::Search {
         id: 5,
+        rows,
         text: text.into(),
         filters: vec![Filter::NoHidden],
         shortcuts: vec![Shortcut {
@@ -1053,6 +1059,7 @@ fn version_11_messages_round_trip() {
         total: 9,
         rows: vec![peer_row(RowOpen::Nothing)],
         text: false,
+        files: true,
     });
     let mut status = sample_status();
     status.peers = PeersStatus {
@@ -1064,10 +1071,92 @@ fn version_11_messages_round_trip() {
             online: false,
             on: true,
             text: false,
+            files: true,
         }],
         ..PeersStatus::default()
     };
     round_trip(&ServiceReply::Status(status));
+}
+
+#[test]
+fn version_35_limits_of_paired_machines_keep_their_ranges() {
+    const { assert!(PROTOCOL_VERSION >= 35) };
+    let limits = |machines, rows| TrayRequest::SetPeerLimits {
+        id: 1,
+        machines,
+        rows,
+    };
+    round_trip(&limits(1, 10));
+    round_trip(&limits(32, 1000));
+    let TrayRequest::Query(q) = query_with(Vec::new()) else {
+        panic!("not a search");
+    };
+    round_trip(&TrayRequest::AskPeers(q));
+    for (machines, rows) in [(0, 50), (33, 50), (10, 9), (10, 1001)] {
+        assert!(refused(&limits(machines, rows)));
+    }
+    round_trip(&peer_search_for("plan", 1));
+    round_trip(&peer_search_for("plan", MAX_PEER_ROWS));
+    assert!(refused(&peer_search_for("plan", 0)));
+    assert!(refused(&peer_search_for("plan", MAX_PEER_ROWS + 1)));
+    let status = |machine: &str| {
+        let mut status = sample_status();
+        status.peers.last_pairing = LastPairing::Full {
+            machine: machine.into(),
+        };
+        ServiceReply::Status(status)
+    };
+    round_trip(&status("desk"));
+    assert!(refused(&status("")));
+}
+
+#[test]
+fn version_35_copies_of_a_machines_files_are_checked() {
+    round_trip(&TrayRequest::SetMachineFiles {
+        id: 1,
+        machine: "desk".into(),
+        on: true,
+    });
+    let ask = |ask: FileAsk| PeerRequest::File {
+        id: 1,
+        copy: u64::MAX,
+        ask,
+    };
+    let of = |machine: &str, ask: FileAsk| TrayRequest::File {
+        id: 1,
+        machine: machine.into(),
+        copy: 7,
+        ask,
+    };
+    let open = |path: &str| FileAsk::Open { path: path.into() };
+    for a in [open("/a/b"), FileAsk::Piece { offset: 9 }, FileAsk::Close] {
+        round_trip(&ask(a.clone()));
+        round_trip(&of("desk", a));
+    }
+    assert!(refused(&ask(open(""))));
+    assert!(refused(&of("desk", open(&"x".repeat(MAX_PATH + 1)))));
+    assert!(refused(&of("", FileAsk::Close)));
+
+    let reply = |reply: FileReply| PeerReply::File { id: 1, reply };
+    let here = |reply: FileReply| ServiceReply::File { id: 1, reply };
+    let piece = |n| FileReply::Piece {
+        bytes: vec![7; n],
+        end: Some([3; 32]),
+    };
+    let opened = FileReply::Opened {
+        size: 5,
+        modified: Timestamp(6),
+    };
+    let refusal = FileReply::Refused("why".into());
+    for r in [opened, piece(MAX_FILE_PIECE), FileReply::Closed, refusal] {
+        round_trip(&reply(r.clone()));
+        round_trip(&here(r));
+    }
+    assert!(refused(&reply(piece(MAX_FILE_PIECE + 1))));
+    // Only the own service says that a machine did not answer.
+    let none = FileReply::NoAnswer("why".into());
+    assert!(refused(&reply(none.clone())));
+    round_trip(&here(none));
 }
 
 #[test]
@@ -1080,9 +1169,10 @@ fn peer_messages_past_their_limits_are_refused() {
     // More rows than a machine may send.
     assert!(refused(&PeerReply::Rows {
         id: 1,
-        total: 1000,
+        total: 2000,
         rows: vec![peer_row(RowOpen::Nothing); MAX_PEER_ROWS as usize + 1],
         text: false,
+        files: false,
     }));
     // More rows than the count.
     assert!(refused(&PeerReply::Rows {
@@ -1090,18 +1180,21 @@ fn peer_messages_past_their_limits_are_refused() {
         total: 0,
         rows: vec![peer_row(RowOpen::Nothing)],
         text: false,
+        files: false,
     }));
     // A row of another machine opens nothing here.
     for open in [
         RowOpen::Own,
         RowOpen::Path("/etc/passwd".into()),
         RowOpen::Link("https://example.com".into()),
+        RowOpen::Copy,
     ] {
         assert!(refused(&PeerReply::Rows {
             id: 1,
             total: 1,
             rows: vec![peer_row(open)],
             text: false,
+            files: true,
         }));
     }
     let mut status = sample_status();
@@ -1112,6 +1205,7 @@ fn peer_messages_past_their_limits_are_refused() {
             online: true,
             on: false,
             text: false,
+            files: false,
         };
         MAX_MACHINES + 1
     ];

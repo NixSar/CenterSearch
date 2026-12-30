@@ -26,12 +26,17 @@ pub(crate) fn one(
 ) -> Option<Answered> {
     match reply(inner, name, key, addrs, req, limit)? {
         PeerReply::Rows {
-            total, rows, text, ..
+            total,
+            rows,
+            text,
+            files,
+            ..
         } => Some(Answered {
             machine: name.to_owned(),
             total,
             rows,
             text,
+            files,
         }),
         _ => None,
     }
@@ -47,7 +52,12 @@ pub(crate) fn reply(
     limit: Duration,
 ) -> Option<PeerReply> {
     let deadline = Instant::now() + limit;
-    let mut kept = lock(&inner.kept).remove(name);
+    // A copy does not take the connection of the searches.
+    let place = match req {
+        PeerRequest::File { .. } => &inner.kept_for_copies,
+        _ => &inner.kept,
+    };
+    let mut kept = lock(place).remove(name);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -70,7 +80,7 @@ pub(crate) fn reply(
                     .by_key(key)
                     .is_some_and(|p| p.name == name);
                 if still && !inner.stopping.load(Ordering::SeqCst) {
-                    lock(&inner.kept).insert(name.to_owned(), s);
+                    lock(place).insert(name.to_owned(), s);
                 }
                 return Some(reply);
             }
@@ -94,6 +104,7 @@ fn exchange(s: &mut Session, req: &PeerRequest, deadline: Instant) -> io::Result
         | (PeerRequest::Preview { id: asked, .. }, PeerReply::Preview { id: got, .. })
         | (PeerRequest::PreviewPage { id: asked, .. }, PeerReply::Marks { id: got, .. })
         | (PeerRequest::ReadText { id: asked, .. }, PeerReply::Text { id: got, .. })
+        | (PeerRequest::File { id: asked, .. }, PeerReply::File { id: got, .. })
         | (PeerRequest::StopPreview { id: asked }, PeerReply::Stopped { id: got }) => asked == got,
         _ => false,
     };

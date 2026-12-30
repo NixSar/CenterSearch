@@ -151,7 +151,7 @@ Filters and words can be put together in any order. Every part must match.
 - Drag results into a folder, an email or another program, as from your file manager. Esc cancels.
 [windows] - Dropped in a folder on the same drive they are moved, on another drive copied. Ctrl always copies, Shift always moves.
 [linux] - The program you drop them on asks or decides whether they are copied or moved.
-- Files on this computer come first. Rows from paired computers follow in groups of their own.
+- Files on this computer come first. Those of paired computers are in a table of their own below, with its own order and column widths.
 ### Right-click menu
 - **Open**, **Open folder** and **Open with** open the file, its folder, or the file in a program you choose.
 - **Copy** and **Cut** put the files on the clipboard, to paste in your file manager.
@@ -241,9 +241,12 @@ Only what is listed here can be found.
 
 ## Network
 - **Share search with paired computers**: finds files on your other computers on the same local network, and lets them find yours. Off unless you turn it on.
+- **Paired computers, at most**: from 1 to 32. Computers already paired stay when you lower it.
+- **Results from each computer**: how many rows each paired computer sends for a search, from 10 to 1,000.
 - **Show pairing code** and **Pair…**: connect two computers. See **Paired computers**.
 [windows] - **Allow in Windows Firewall**: shown when Windows Firewall blocks paired computers.
 - **Include in search**: turn it off to leave one computer out for a while.
+- **Allow copying files**: lets that computer open and copy the files indexed on this one. Off unless you turn it on.
 - **Unlock text search…**: enter the other computer's password, key file, or both, to search the text in its files too.
 - **Unpair**: ends the connection.
 
@@ -341,7 +344,10 @@ Search the files of your other computers on the same local network.
 - On both computers turn on **Share search with paired computers** under Settings > Network.
 - On the first, click **Show pairing code**. It is valid for two minutes.
 - On the second, click **Pair…** beside the first one's name and type the code.
-- Results of the other computer appear in a group of their own. You can preview them and copy their names and paths, but not open them.
+- The results of all paired computers appear in one table below your own, with the computer in the last column. A computer that is off or finds nothing is not shown.
+- To open or copy their files, turn on **Allow copying files** for this computer in Settings > Network on the computer that has the files.
+- **Copy to folder…** in the right-click menu copies the selected files. A file with the same name is never replaced: the copy gets a number.
+- **Open** and a double-click open a read-only copy. It is deleted when the CenterSearch service starts again, so use **Copy to folder…** for a file you want to keep or change. Programs and scripts can only be copied.
 - A paired computer can preview every image, PDF, video, music and text file indexed on this one. Of a video it gets one picture, of music the cover and the tags, not the file itself. Pair only computers you trust.
 - The text read by plugins is searched there only after you enter that computer's password, key file, or both, under **Unlock text search…**.
 

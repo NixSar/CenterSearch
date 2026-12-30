@@ -10,8 +10,8 @@ use channel::Framed;
 use core_protocol::handshake::{Hello, HelloReply, Role};
 use core_protocol::images::{Password, Protection, WorkKind};
 use core_protocol::message::{
-    PluginStatus, Query, RowRange, ServiceReply, Setting, SettingValue, Sort, SortKey, Source,
-    Status, TrayRequest,
+    PluginStatus, Query, ResultRow, Results, RowRange, ServiceReply, Setting, SettingValue, Sort,
+    SortKey, Source, Status, TrayRequest,
 };
 
 pub const PLUGIN: &str = "ocr";
@@ -89,24 +89,50 @@ impl Client {
             .expect("the OCR plugin is listed")
     }
 
-    /// A search by name order: this computer's rows, and those the paired
-    /// machines gave.
+    fn by_name(&mut self, text: &str) -> Query {
+        Query {
+            id: self.id(),
+            text: text.into(),
+            filters: Vec::new(),
+            shortcuts: Vec::new(),
+            sort: Sort {
+                key: SortKey::Name,
+                descending: false,
+            },
+            rows: RowRange { start: 0, end: 200 },
+            include_offline: false,
+        }
+    }
+
+    /// The rows the paired machines give, each with its machine.
+    pub fn search_peers(&mut self, text: &str) -> Vec<(String, ResultRow)> {
+        let query = self.by_name(text);
+        let id = query.id;
+        self.link.send(&TrayRequest::AskPeers(query)).unwrap();
+        let mut found = Vec::new();
+        loop {
+            match self.answer() {
+                ServiceReply::SourceDone { .. } => {}
+                ServiceReply::Results(Results {
+                    query,
+                    source: Source::Peer { machine },
+                    rows,
+                    ..
+                }) if query == id => {
+                    found.extend(rows.into_iter().map(|r| (machine.clone(), r)));
+                }
+                ServiceReply::AllDone { query } if query == id => return found,
+                other => panic!("unexpected answer to {text}: {other:?}"),
+            }
+        }
+    }
+
+    /// A search by name order: this computer's rows, and those its search
+    /// plugins gave.
     pub fn search(&mut self, text: &str) -> (Rows, Rows) {
-        let id = self.id();
-        self.link
-            .send(&TrayRequest::Query(Query {
-                id,
-                text: text.into(),
-                filters: Vec::new(),
-                shortcuts: Vec::new(),
-                sort: Sort {
-                    key: SortKey::Name,
-                    descending: false,
-                },
-                rows: RowRange { start: 0, end: 200 },
-                include_offline: false,
-            }))
-            .unwrap();
+        let query = self.by_name(text);
+        let id = query.id;
+        self.link.send(&TrayRequest::Query(query)).unwrap();
         let (mut own, mut theirs) = (Vec::new(), Vec::new());
         loop {
             match self.answer() {

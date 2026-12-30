@@ -735,6 +735,20 @@ fn left_out(settings: &Settings, v: VolumeId, root: &Path) -> LeftOut {
     out
 }
 
+/// [`left_out`], and the files opened from paired machines: they are never
+/// indexed.
+fn left_out_of(shared: &Shared, settings: &Settings, v: VolumeId, root: &Path) -> LeftOut {
+    let mut out = left_out(settings, v, root);
+    out.folders.extend(opened_in(&shared.folders.data, root));
+    out
+}
+
+/// The folder of the files opened from paired machines, when it is inside
+/// `root`.
+fn opened_in(data: &Path, root: &Path) -> Option<PathBuf> {
+    below_of(&crate::copies::opened_folder(data), root).map(|below| root.join(below))
+}
+
 /// The folders inside `source`, whose top folder is `root`, that stay
 /// sources of their own.
 fn own_sources_in(settings: &Settings, source: &Source, root: &Path) -> Vec<PathBuf> {
@@ -1777,7 +1791,7 @@ fn start_beside(
     let (id, left_out) = {
         let mut s = shared.settings();
         let id = next_volume(&shared.index, &mut s.settings);
-        let left_out = left_out(&s.settings, folder.volume, &info.root);
+        let left_out = left_out_of(shared, &s.settings, folder.volume, &info.root);
         (VolumeId(id), left_out)
     };
     let root = root_text(info);
@@ -1897,7 +1911,7 @@ fn start_indexer(
             .iter()
             .find(|x| x.volume == v.0 && x.is_network())
             .map(|x| (x.owner.clone(), x.rescan_minutes()));
-        (left_out(&s.settings, v, &info.root), network)
+        (left_out_of(shared, &s.settings, v, &info.root), network)
     };
     if let Some((owner, minutes)) = owner {
         // The mount gone since it was last reached (Linux): its mount point
@@ -2473,6 +2487,28 @@ pub(crate) fn forget(shared: &Shared, v: VolumeId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opened_files_are_left_out_however_the_source_is_written() {
+        let base = if cfg!(windows) { r"C:\" } else { "/" };
+        let data = Path::new(base).join("Users").join("me").join("data");
+        let opened = crate::copies::opened_folder(&data);
+        let me = Path::new(base).join("Users").join("me");
+        assert_eq!(opened_in(&data, &me).as_ref(), Some(&opened));
+        assert_eq!(opened_in(&data, Path::new(base)).as_ref(), Some(&opened));
+        assert_eq!(opened_in(&data, &Path::new(base).join("other")), None);
+        // Windows tells no upper from lower case. The reader compares with
+        // the source as it is written.
+        let written = Path::new(base).join("users").join("ME");
+        let below = Path::new("data").join(core_protocol::message::OPENED_FOLDER);
+        let expected = cfg!(windows).then(|| written.join(below));
+        let found = opened_in(&data, &written);
+        assert_eq!(found, expected);
+        assert_eq!(
+            found.map(|f| f.into_os_string()),
+            expected.map(|f| f.into_os_string())
+        );
+    }
 
     #[test]
     fn the_size_of_a_folder_decides_its_reader() {

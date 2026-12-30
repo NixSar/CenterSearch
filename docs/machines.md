@@ -42,6 +42,11 @@ answer. A paired computer has its state:
 - "Offline": not seen on the network now.
 - "File names only" or "File names and text": what a search finds there.
 
+Two numbers above the list: "Paired computers, at most" (10, from 1 to 32) and
+"Results from each computer" (50, from 10 to 1,000). When the most are paired,
+no code is shown and a further pairing is refused on both computers. Computers
+already paired stay when the number is lowered.
+
 "Unpair" forgets a computer's key: it is no longer asked and no longer
 answered. Paired computers are kept in `peers.toml` in the service's data
 folder, this computer's key in `peer.key` beside it. Only your account and
@@ -85,13 +90,16 @@ as you type it is not wiped.
 ## Results
 
 A search asks every included paired computer that is online, beside this
-computer's own index. Each computer's rows come in a group of their own
-under the results, titled with the computer's name and the number it found.
-A computer sends its first 200 rows. A computer that does not answer within
-3 seconds is left out of that search.
+computer's own index. The rows of all of them come in one table below the
+results, with the columns Name, Path, Size, Date modified and Computer. Its order
+and column widths are its own. A sort by name, path, size or date asks the
+computers again; one by computer orders the rows that are there. The line above
+the table says how many rows are shown of how many were found. A computer that
+finds nothing, is off or does not answer within 3 seconds is not shown.
 
-Rows of another computer cannot be opened from here. Right-click a row for
-"Copy name" and "Copy full path". With the preview pane on, click an image, a
+Right-click a row for "Open", "Copy to folder…", "Copy name" and "Copy full
+path"; the first two are described under "Opening and copying files". With the
+preview pane on, click an image, a
 PDF, a video, music, a text file or a document to see it: the other computer
 draws the page, or reads the text, and sends it over the encrypted connection.
 The text of Office, OpenDocument, RTF and EPUB files is the stored one: it is
@@ -109,7 +117,7 @@ version of CenterSearch on both.
 
 What another computer is sent: the search text with its filters, the saved
 searches the text uses, and the sort order; for a preview the path of the file,
-the page and the search text; and for "Unlock text search…" the password, a
+the page and the search text; for a copy the path of the file; and for "Unlock text search…" the password, a
 hash of the key file, or both. What a search sends back: names, folders, sizes
 and dates of the rows found, from sources that are online. Everything travels
 encrypted between the two computers' keys (Noise IK, X25519,
@@ -131,3 +139,28 @@ longer is answered with files found by name only. A search with `content:`,
 Every search asks the computers again, so their rows follow the filters and
 the order, and a computer that was unpaired or not included is gone from the
 next search.
+
+## Opening and copying files
+
+A paired computer gets files from this one only while "Allow copying files" is
+on for it in Settings > Network here. It is off until you turn it on. It is
+checked for every piece that is sent, so turning it off, or unpairing, ends a
+copy that is running.
+
+- Only files in the index are given, and only those CenterSearch may open:
+  no folders, nothing reached through a link, no file that is only online, and
+  none of CenterSearch's own files.
+- "Copy to folder…" copies the selected files one after another. One that fails
+  does not stop the others; those not copied are listed with the reason. A file
+  of the same name is never replaced: the copy gets a number, as in
+  `plan (2).pdf`.
+- "Open" and a double-click copy the file into the folder `opened` beside the
+  index, read-only, and open it from there. The folder is emptied when the
+  service starts. Programs and scripts are not opened, only copied.
+- A file is sent in pieces of up to 1 MB. It is written under a temporary name
+  and gets its own only after its size and SHA-256 checksum were found right.
+  A file that changes while it is copied is not kept.
+- When the connection drops, the copy waits up to 30 seconds and goes on where it
+  was. After Cancel or a failure the unfinished file is deleted.
+- The log gives the reason when a copy is refused, without the names of files or
+  computers.

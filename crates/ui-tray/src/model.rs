@@ -18,6 +18,7 @@ use crate::appearance::State;
 use crate::format;
 use crate::format::{count, plural};
 use crate::link::Event;
+use crate::peer_table::{By, PeerTable};
 use crate::rows::{Places, TallRows};
 use crate::saved::Saved;
 use crate::selection::file_of;
@@ -68,20 +69,12 @@ pub enum Connection {
     Connected,
 }
 
-/// One search plugin's or one paired machine's rows for the search shown,
-/// under its name.
+/// One search plugin's rows for the search shown, under its name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginPart {
     pub name: String,
-    /// A paired machine's: its rows open nothing here.
-    pub machine: bool,
     pub rows: Vec<ResultRow>,
-    /// How many the machine found; it sends the first of them.
-    pub total: u64,
-    /// A machine's rows of the search before, kept on screen until this
-    /// search's answer replaces them.
-    stale: bool,
-    /// The plugin or machine has nothing more for this search.
+    /// The plugin has nothing more for this search.
     pub done: bool,
 }
 
@@ -90,8 +83,6 @@ impl PluginPart {
     pub fn heading(&self) -> String {
         if !self.done {
             format!("{} (searching)", self.name)
-        } else if self.machine {
-            format!("{} ({})", self.name, self.total)
         } else {
             format!("{} ({})", self.name, self.rows.len())
         }
@@ -150,6 +141,8 @@ pub struct Model {
     /// The search plugins' rows for the search shown, in the order their
     /// first rows arrived.
     plugin_parts: Vec<PluginPart>,
+    /// The paired computers' rows for the search shown.
+    pub peers: PeerTable,
     /// The search text the plugin parts belong to. A search of the same
     /// text (a refresh, another order) keeps them: the service does not
     /// ask the plugins again.
@@ -254,6 +247,7 @@ impl Model {
         Self {
             connection: Connection::Waiting("Connecting to the CenterSearch service.".into()),
             plugin_parts: Vec::new(),
+            peers: PeerTable::default(),
             parts_text: None,
             status: None,
             replaced: None,
@@ -421,19 +415,31 @@ impl Model {
                 }
                 self.entries = entries;
                 self.shape = shape;
+                // Turned off, or not on the network: not shown.
+                self.peers.keep(|name| {
+                    let mut all = s.peers.machines.iter();
+                    s.peers.on && all.any(|m| m.name == name && m.paired && m.on && m.online)
+                });
+                let asked = self.peers.query.is_some();
+                let ask = s.peers.on != asked && self.query.is_some();
                 self.status = Some(s);
                 self.maybe_refresh();
+                // Sharing was turned on or off, or this is the first status.
+                if ask && self.peers.query.is_some() == asked {
+                    self.ask_peers();
+                }
+            }
+            ServiceReply::Results(r) if Some(r.query) == self.peers.query => {
+                if let Source::Peer { machine } = r.source {
+                    self.peers.answer(machine, r.total, r.rows);
+                }
+            }
+            ServiceReply::AllDone { query } if Some(query) == self.peers.query => {
+                self.peers.end();
             }
             ServiceReply::Results(r) if Some(r.query) == self.query => {
-                let group = match &r.source {
-                    Source::Plugin { name } => Some((name.clone(), false)),
-                    Source::Peer { machine } => Some((machine.clone(), true)),
-                    _ => None,
-                };
-                if let Some((name, machine)) = group {
-                    let part = self.part(name, machine);
-                    part.total = r.total;
-                    part.stale = false;
+                if let Source::Plugin { name } = &r.source {
+                    let part = self.part(name.clone());
                     // The first rows replace what it gave before.
                     if r.first_row == 0 {
                         part.rows = r.rows;
@@ -483,22 +489,18 @@ impl Model {
                 self.done = true;
             }
             ServiceReply::SourceDone { query, source } if Some(query) == self.query => {
-                let (name, machine) = match source {
-                    Source::Plugin { name } => (name, false),
-                    Source::Peer { machine } => (machine, true),
-                    _ => return,
+                let Source::Plugin { name } = source else {
+                    return;
                 };
                 // A plugin that had no rows gets no part.
                 let mut parts = self.plugin_parts.iter_mut();
-                if let Some(p) = parts.find(|p| p.name == name && p.machine == machine) {
+                if let Some(p) = parts.find(|p| p.name == name) {
                     p.done = true;
                 }
             }
             ServiceReply::AllDone { query } if Some(query) == self.query => {
                 self.take_over();
                 self.done = true;
-                // A machine that gave this search no answer has no rows.
-                self.plugin_parts.retain(|p| !p.stale);
                 for p in &mut self.plugin_parts {
                     p.done = true;
                 }
@@ -729,7 +731,7 @@ impl Model {
         }
         self.sort = sort;
         if self.query.is_some() {
-            self.send_query(false);
+            self.send_own_query(false);
         }
     }
 
@@ -746,7 +748,7 @@ impl Model {
         }
         self.offline = on;
         if self.query.is_some() {
-            self.send_query(false);
+            self.send_own_query(false);
         }
     }
 
@@ -774,19 +776,13 @@ impl Model {
     }
 
     /// The part of the plugin `name`, made when its first rows arrive.
-    fn part(&mut self, name: String, machine: bool) -> &mut PluginPart {
-        let found = self
-            .plugin_parts
-            .iter()
-            .position(|p| p.name == name && p.machine == machine);
+    fn part(&mut self, name: String) -> &mut PluginPart {
+        let found = self.plugin_parts.iter().position(|p| p.name == name);
         let i = match found {
             Some(i) => i,
             None => {
                 self.plugin_parts.push(PluginPart {
                     name,
-                    machine,
-                    total: 0,
-                    stale: false,
                     rows: Vec::new(),
                     done: false,
                 });
@@ -801,10 +797,50 @@ impl Model {
         &self.plugin_parts
     }
 
-    /// Sends the search for the text in the box, cancelling the one before.
-    /// `keep`: the rows shown stay until the first answer (a refresh of
-    /// the same text).
+    /// Sorts the paired computers' table; see [`PeerTable::set_sort`].
+    pub fn sort_peers(&mut self, by: By, descending: bool) {
+        if self.peers.set_sort(by, descending) {
+            self.ask_peers();
+        }
+    }
+
+    /// Asks the paired computers for the search shown, in place of the one
+    /// before.
+    fn ask_peers(&mut self) {
+        if let Some(query) = self.peers.query.take() {
+            self.outbox.push(TrayRequest::Cancel { query });
+        }
+        let on = self.status.as_ref().is_some_and(|s| s.peers.on);
+        if self.query.is_none() || !on {
+            self.peers.begin(None);
+            return;
+        }
+        let id = self.id();
+        self.peers.begin(Some(id));
+        let search = self.search_text();
+        self.outbox.push(TrayRequest::AskPeers(Query {
+            id,
+            text: search.text,
+            filters: Vec::new(),
+            shortcuts: search.shortcuts,
+            sort: self.peers.asks(),
+            rows: RowRange {
+                start: 0,
+                end: CHUNK,
+            },
+            include_offline: false,
+        }));
+    }
+
+    /// Sends the search for the text in the box to the service and the
+    /// paired computers, cancelling the one before. `keep`: the rows shown
+    /// stay until the first answer (a refresh of the same text).
     fn send_query(&mut self, keep: bool) {
+        self.send_own_query(keep);
+        self.ask_peers();
+    }
+
+    fn send_own_query(&mut self, keep: bool) {
         if let Some(old) = self.query.take() {
             self.outbox.push(TrayRequest::Cancel { query: old });
         }
@@ -820,11 +856,6 @@ impl Model {
         if self.parts_text.as_deref() != Some(self.text.as_str()) || !self.connected() {
             self.plugin_parts.clear();
             self.parts_text = Some(self.text.clone());
-        }
-        // The machines are asked on every search: their rows stay on
-        // screen until the new answer, and go when none comes.
-        for p in self.plugin_parts.iter_mut().filter(|p| p.machine) {
-            p.stale = true;
         }
         self.asked.clear();
         self.answered.clear();
@@ -1050,11 +1081,36 @@ impl Model {
         }
     }
 
+    /// Settings > Network > "Paired computers, at most" and "Results from
+    /// each computer".
+    pub fn set_peer_limits(&mut self, machines: u32, rows: u32) {
+        self.clear_messages();
+        let id = self.id();
+        self.outbox
+            .push(TrayRequest::SetPeerLimits { id, machines, rows });
+        // Shown at once; the next status confirms it.
+        if let Some(s) = &mut self.status {
+            s.peers.most = machines;
+            s.peers.rows = rows;
+        }
+    }
+
     /// "Include in search" next to a paired machine.
     pub fn set_machine_on(&mut self, machine: &str, on: bool) {
         self.clear_messages();
         let id = self.id();
         self.outbox.push(TrayRequest::SetMachineOn {
+            id,
+            machine: machine.to_owned(),
+            on,
+        });
+    }
+
+    /// "Allow copying files" next to a paired machine.
+    pub fn set_machine_files(&mut self, machine: &str, on: bool) {
+        self.clear_messages();
+        let id = self.id();
+        self.outbox.push(TrayRequest::SetMachineFiles {
             id,
             machine: machine.to_owned(),
             on,
@@ -1772,88 +1828,126 @@ mod tests {
     }
 
     #[test]
-    fn a_paired_machines_rows_are_kept_under_its_name_with_its_count() {
-        let mut m = connected();
+    fn a_paired_machines_rows_are_in_a_table_of_their_own() {
+        let mut m = with_laptop(true, true);
         m.search("title");
-        let q = query_id(&m.take_outbox());
-        let from = |name: &str| Source::Peer {
-            machine: name.into(),
-        };
-        // A plugin of the same name is another group.
+        let sent = m.take_outbox();
+        let (q, peers) = (query_id(&sent), asked_peers(&sent).unwrap().id);
+        assert_ne!(q, peers);
+        // A plugin of the same name is something else.
         m.on_event(Event::Reply(plugin_results(q, "laptop", 0, &["p"])));
-        m.on_event(Event::Reply(ServiceReply::Results(Results {
-            query: q,
-            source: from("laptop"),
-            total: 950,
+        m.on_event(Event::Reply(from_laptop(peers, 950, &["a.txt", "b.txt"])));
+        m.peers.settle();
+        assert_eq!(m.total, 0, "not among this machine's rows");
+        assert_eq!(m.plugin_parts().len(), 1);
+        assert_eq!(m.peers.len(), 2);
+        // The count is the other machine's, not the number of rows sent.
+        assert_eq!(m.peers.title(), "Paired computers: 2 of 950 matches");
+        // Each search ends by itself.
+        m.on_event(Event::Reply(ServiceReply::AllDone { query: peers }));
+        assert!(!m.answered());
+        m.on_event(Event::Reply(ServiceReply::AllDone { query: q }));
+        assert!(m.answered());
+    }
+
+    fn with_laptop(on: bool, online: bool) -> Model {
+        let mut m = connected();
+        m.on_event(Event::Reply(laptop_status(on, online)));
+        m.take_outbox();
+        m
+    }
+
+    fn laptop_status(on: bool, online: bool) -> ServiceReply {
+        let mut s = status(Vec::new(), true);
+        s.peers.on = on;
+        s.peers.machines = vec![core_protocol::message::MachineStatus {
+            name: "laptop".into(),
+            paired: true,
+            online,
+            on: true,
+            text: false,
+            files: false,
+        }];
+        ServiceReply::Status(s)
+    }
+
+    fn from_laptop(query: RequestId, total: u64, rows: &[&str]) -> ServiceReply {
+        ServiceReply::Results(Results {
+            query,
+            source: Source::Peer {
+                machine: "laptop".into(),
+            },
+            total,
             first_row: 0,
             lines: false,
             text_comes: false,
-            rows: vec![row("a.txt"), row("b.txt")],
-        })));
-        assert_eq!(m.total, 0, "not among this machine's rows");
-        let parts = m.plugin_parts();
-        assert_eq!(parts.len(), 2);
-        assert!(!parts[0].machine);
-        assert!(parts[1].machine);
-        assert_eq!(parts[1].rows.len(), 2);
-        assert_eq!(parts[1].heading(), "laptop (searching)");
-        m.on_event(Event::Reply(ServiceReply::SourceDone {
-            query: q,
-            source: from("laptop"),
-        }));
-        let parts = m.plugin_parts();
-        assert!(parts[1].done && !parts[0].done);
-        // The count is the other machine's, not the number of rows sent.
-        assert_eq!(parts[1].heading(), "laptop (950)");
-        m.on_event(Event::Reply(ServiceReply::AllDone { query: q }));
-        assert_eq!(m.plugin_parts()[0].heading(), "laptop (1)");
+            rows: rows.iter().map(|r| row(r)).collect(),
+        })
+    }
+
+    fn asked_peers(out: &[TrayRequest]) -> Option<Query> {
+        out.iter().find_map(|r| match r {
+            TrayRequest::AskPeers(q) => Some(q.clone()),
+            _ => None,
+        })
     }
 
     #[test]
-    fn a_machines_rows_follow_each_search_of_the_same_text() {
-        let mut m = connected();
+    fn each_table_has_a_sort_of_its_own() {
+        let mut m = with_laptop(true, true);
         m.search("title");
-        let q = query_id(&m.take_outbox());
-        let machine = |query, total| {
-            ServiceReply::Results(Results {
-                query,
-                source: Source::Peer {
-                    machine: "laptop".into(),
-                },
-                total,
-                first_row: 0,
-                lines: false,
-                text_comes: false,
-                rows: vec![row("a.txt")],
-            })
-        };
-        m.on_event(Event::Reply(plugin_results(q, "Mail", 0, &["c"])));
-        m.on_event(Event::Reply(machine(q, 9)));
-        m.on_event(Event::Reply(ServiceReply::AllDone { query: q }));
-        assert_eq!(m.plugin_parts().len(), 2);
-
-        // Another order of the same text: the machine's rows stay on
-        // screen until its new answer replaces them.
+        let first = asked_peers(&m.take_outbox()).unwrap();
+        assert_eq!(first.sort.key, SortKey::Relevance);
+        // The local list's sort asks no paired computer.
         m.set_sort(Sort {
             key: SortKey::Size,
             descending: true,
         });
-        let q2 = query_id(&m.take_outbox());
-        assert_eq!(m.plugin_parts().len(), 2);
-        m.on_event(Event::Reply(machine(q2, 4)));
-        m.on_event(Event::Reply(ServiceReply::AllDone { query: q2 }));
-        assert_eq!(m.plugin_parts()[1].total, 4);
+        assert!(asked_peers(&m.take_outbox()).is_none());
+        // The other one's asks the paired computers only.
+        m.sort_peers(By::Rows(SortKey::Modified), true);
+        let sent = m.take_outbox();
+        assert!(matches!(sent[0], TrayRequest::Cancel { query } if query == first.id));
+        assert!(!sent.iter().any(|r| matches!(r, TrayRequest::Query(_))));
+        let second = asked_peers(&sent).unwrap();
+        assert_eq!(second.text, "title");
+        assert_eq!(
+            (second.sort.key, second.sort.descending),
+            (SortKey::Modified, true)
+        );
+        assert_eq!(m.sort().key, SortKey::Size);
+        // By computer: nobody is asked.
+        m.sort_peers(By::Computer, false);
+        assert!(m.take_outbox().is_empty());
+        // The answer to the first question comes too late.
+        m.on_event(Event::Reply(from_laptop(first.id, 1, &["old"])));
+        m.on_event(Event::Reply(from_laptop(second.id, 1, &["new"])));
+        m.peers.settle();
+        assert_eq!(m.peers.get(0).unwrap().1.name, "new");
+    }
 
-        // A search the machine does not answer (unpaired, unticked, off):
-        // its rows go, the plugin's stay.
-        m.set_sort(Sort {
-            key: SortKey::Name,
-            descending: false,
-        });
-        let q3 = query_id(&m.take_outbox());
-        m.on_event(Event::Reply(ServiceReply::AllDone { query: q3 }));
-        let names: Vec<&str> = m.plugin_parts().iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["Mail"]);
+    #[test]
+    fn paired_computers_are_asked_while_sharing_is_on_and_shown_while_there() {
+        let mut m = with_laptop(false, true);
+        m.search("title");
+        assert!(asked_peers(&m.take_outbox()).is_none());
+        // Turned on while a search is shown.
+        m.on_event(Event::Reply(laptop_status(true, true)));
+        let q = asked_peers(&m.take_outbox()).unwrap();
+        m.on_event(Event::Reply(from_laptop(q.id, 1, &["a"])));
+        m.peers.settle();
+        assert_eq!(m.peers.len(), 1);
+        m.on_event(Event::Reply(laptop_status(true, true)));
+        assert!(asked_peers(&m.take_outbox()).is_none(), "asked already");
+        // It went off.
+        m.on_event(Event::Reply(laptop_status(true, false)));
+        m.peers.settle();
+        assert!(m.peers.is_empty());
+        // The box was emptied.
+        m.on_event(Event::Reply(from_laptop(q.id, 1, &["a"])));
+        m.search("");
+        assert!(m.peers.is_empty());
+        assert!(asked_peers(&m.take_outbox()).is_none());
     }
 
     #[test]
@@ -1882,6 +1976,11 @@ mod tests {
             TrayRequest::Unpair { machine, .. } if machine == "laptop"
         ));
         assert_eq!(sent.len(), 3);
+        m.set_machine_files("laptop", true);
+        assert!(matches!(
+            &m.take_outbox()[..],
+            [TrayRequest::SetMachineFiles { machine, on: true, .. }] if machine == "laptop"
+        ));
         // Shown at once; the next status confirms it.
         assert!(m.status.as_ref().unwrap().peers.on);
 
@@ -1891,6 +1990,7 @@ mod tests {
             online,
             on: true,
             text: false,
+            files: false,
         };
         let state = |online| machine_state(&machine(true, online));
         assert_eq!(state(true), (State::Fine, "Connected"));

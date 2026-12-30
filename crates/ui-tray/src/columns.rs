@@ -13,6 +13,10 @@ pub const KEYS: [SortKey; 4] = [
 ];
 /// Widths when nothing is saved.
 pub const DEFAULT: [f32; 4] = [0.32, 0.40, 0.12, 0.16];
+/// The columns of the paired computers' table; their sorts are
+/// [`crate::peer_table::KEYS`].
+pub const PEER_HEADINGS: [&str; 5] = ["Name", "Path", "Size", "Date modified", "Computer"];
+pub const PEER_DEFAULT: [f32; 5] = [0.28, 0.32, 0.10, 0.15, 0.15];
 /// The narrowest a column may be dragged.
 pub const MIN: f32 = 0.05;
 
@@ -35,7 +39,7 @@ pub fn next_sort(current: Sort, key: SortKey) -> Sort {
 /// The widths after the edge between column `edge` and the next one moved
 /// by `delta` (a share of the row). Neither column gets narrower than
 /// [`MIN`]; the others keep their widths.
-pub fn resize(widths: [f32; 4], edge: usize, delta: f32) -> [f32; 4] {
+pub fn resize<const N: usize>(widths: [f32; N], edge: usize, delta: f32) -> [f32; N] {
     let mut w = widths;
     if edge + 1 >= w.len() || !delta.is_finite() {
         return w;
@@ -53,16 +57,18 @@ pub fn resize(widths: [f32; 4], edge: usize, delta: f32) -> [f32; 4] {
 
 /// Whether saved widths can be used: each at least [`MIN`], together the
 /// whole row.
-pub fn valid(widths: &[f32; 4]) -> bool {
+pub fn valid(widths: &[f32]) -> bool {
     widths.iter().all(|w| w.is_finite() && *w >= MIN - 1e-4)
         && (widths.iter().sum::<f32>() - 1.0).abs() < 0.01
 }
 
 /// Where the columns start and end in a row `width` wide, from its left.
-pub fn edges(widths: &[f32; 4], width: f32) -> [f32; 5] {
-    let mut e = [0.0; 5];
-    for i in 0..4 {
-        e[i + 1] = e[i] + widths[i] * width;
+pub fn edges(widths: &[f32], width: f32) -> Vec<f32> {
+    let mut e = vec![0.0];
+    let mut at = 0.0;
+    for w in widths {
+        at += w * width;
+        e.push(at);
     }
     e
 }
@@ -111,7 +117,8 @@ mod tests {
 
     #[test]
     fn saved_widths_checked() {
-        assert!(valid(&DEFAULT));
+        assert!(valid(&DEFAULT) && valid(&PEER_DEFAULT));
+        assert!(valid(&resize(PEER_DEFAULT, 3, 0.02)));
         assert!(!valid(&[0.5, 0.5, 0.5, 0.5]));
         assert!(!valid(&[0.97, 0.01, 0.01, 0.01]));
         assert!(!valid(&[f32::NAN, 0.4, 0.3, 0.3]));

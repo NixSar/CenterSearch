@@ -91,6 +91,7 @@ query-engine.workspace = true
 redb.workspace = true
 serde.workspace = true
 service.workspace = true
+sha2.workspace = true
 ui-tray = { path = "../crates/ui-tray" }
 
 [lints]

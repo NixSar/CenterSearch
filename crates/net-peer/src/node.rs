@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -39,8 +39,12 @@ pub(crate) struct Inner {
     pub seen: Mutex<HashMap<String, Seen>>,
     /// One kept connection per machine asked.
     pub kept: Mutex<HashMap<String, Session>>,
+    /// The same for copying files.
+    pub kept_for_copies: Mutex<HashMap<String, Session>>,
     pub answer: Answer,
     pub idle: Duration,
+    /// Machines paired by code, at most.
+    pub most: AtomicUsize,
     pub stopping: AtomicBool,
     /// Connections being served now.
     pub conns: Mutex<HashMap<u64, listen::Conn>>,
@@ -133,6 +137,11 @@ impl Caller<'_> {
     pub fn is_paired(&self) -> bool {
         lock(self.store).by_key(&self.key).is_some()
     }
+
+    /// Whether it is still paired and "Allow copying files" is on for it.
+    pub fn may_copy(&self) -> bool {
+        lock(self.store).by_key(&self.key).is_some_and(|p| p.files)
+    }
 }
 
 /// Machines kept from the network, at most.
@@ -183,6 +192,19 @@ impl Inner {
     pub fn take_code(&self) -> Option<(Code, u64)> {
         lock(&self.offer).take(Instant::now())
     }
+
+    /// Closes the connections kept to the machine `name`.
+    pub fn forget_kept(&self, name: &str) {
+        lock(&self.kept).remove(name);
+        lock(&self.kept_for_copies).remove(name);
+    }
+
+    /// Whether there is no place for a machine that `same` does not find
+    /// among the paired ones.
+    pub fn is_full(&self, store: &Store, same: impl Fn(&Key) -> bool) -> bool {
+        store.peers().len() >= self.most.load(Ordering::SeqCst)
+            && !store.peers().iter().any(|p| same(&p.key))
+    }
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -213,8 +235,10 @@ impl Node {
             store: Mutex::new(store),
             seen: Mutex::default(),
             kept: Mutex::default(),
+            kept_for_copies: Mutex::default(),
             answer: config.answer,
             idle: config.idle,
+            most: AtomicUsize::new(config.most as usize),
             stopping: AtomicBool::new(false),
             conns: Mutex::default(),
             taken: AtomicU64::new(0),
@@ -281,8 +305,18 @@ impl Node {
     pub fn add_peer(&self, name: &str, key: &Key) -> io::Result<()> {
         lock(&self.inner.store).add(name, key)?;
         // A connection kept under the name may be to another key.
-        lock(&self.inner.kept).remove(name);
+        self.inner.forget_kept(name);
         Ok(())
+    }
+
+    /// How many machines may be paired by code. Those paired already stay.
+    pub fn set_most(&self, most: u32) {
+        self.inner.most.store(most as usize, Ordering::SeqCst);
+    }
+
+    /// Whether the most are paired.
+    pub fn is_full(&self) -> bool {
+        self.inner.is_full(&lock(&self.inner.store), |_| false)
     }
 
     /// "Show pairing code": a new code, shown for [`CODE_TIME`]. It takes
@@ -338,6 +372,11 @@ impl Node {
             .get(machine)
             .map(|s| (s.addrs.clone(), s.hint.clone()))
             .ok_or(PairError::NotSeen)?;
+        let store = lock(&self.inner.store);
+        if self.inner.is_full(&store, |key| key_hint(key) == hint) {
+            return Err(PairError::Full);
+        }
+        drop(store);
         Ok(PairJob {
             inner: self.inner.clone(),
             machine: machine.to_owned(),
@@ -351,7 +390,7 @@ impl Node {
     /// connection kept to it is closed. Whether it was paired.
     pub fn unpair(&self, name: &str) -> io::Result<bool> {
         let was = lock(&self.inner.store).remove(name)?;
-        lock(&self.inner.kept).remove(name);
+        self.inner.forget_kept(name);
         let mut offer = lock(&self.inner.offer);
         if matches!(&offer.last, Some(PairOutcome::Paired(n)) if n == name) {
             offer.last = None;
@@ -361,7 +400,12 @@ impl Node {
 
     /// "Include in search". Whether the machine is paired.
     pub fn set_on(&self, name: &str, on: bool) -> io::Result<bool> {
-        lock(&self.inner.store).set_on(name, on)
+        lock(&self.inner.store).change(name, |p| p.on = on)
+    }
+
+    /// "Allow copying files". Whether the machine is paired.
+    pub fn set_files(&self, name: &str, on: bool) -> io::Result<bool> {
+        lock(&self.inner.store).change(name, |p| p.files = on)
     }
 
     /// Says where a machine is, as finding it on the network does. An
@@ -394,6 +438,7 @@ impl Node {
                     .get(&p.name)
                     .is_some_and(|s| s.hint == key_hint(&p.key)),
                 on: p.on,
+                files: p.files,
             })
             .collect();
         for name in seen.keys() {
@@ -403,6 +448,7 @@ impl Node {
                     paired: false,
                     online: true,
                     on: false,
+                    files: false,
                 });
             }
         }
@@ -484,6 +530,7 @@ impl Node {
         }
         listen::close_all(&self.inner);
         lock(&self.inner.kept).clear();
+        lock(&self.inner.kept_for_copies).clear();
     }
 }
 /// One request to one paired machine, ready to be sent.
@@ -538,7 +585,10 @@ impl PairJob {
             let (name, code) = (&inner.name, &self.code);
             let asked = wire::pair_ask(stream, Some(deadline), me, name, code, &self.hint);
             let other = matches!(&asked, Err(e) if e.kind() == io::ErrorKind::NotConnected);
-            key = asked.map_err(|_| PairError::NoMatch);
+            key = asked.map_err(|e| match e.kind() {
+                io::ErrorKind::QuotaExceeded => PairError::TheyAreFull,
+                _ => PairError::NoMatch,
+            });
             if !other {
                 break;
             }
@@ -553,12 +603,16 @@ impl PairJob {
         if inner.stopping.load(Ordering::SeqCst) {
             return Err(PairError::NoMatch);
         }
+        // Another one was paired meanwhile.
+        if inner.is_full(&store, |k| *k == key) {
+            return Err(PairError::Full);
+        }
         store
             .add(&self.machine, &key)
             .map_err(|e| PairError::NotSaved(e.to_string()))?;
         drop(store);
         // A connection kept under the name may be to another key.
-        lock(&inner.kept).remove(&self.machine);
+        inner.forget_kept(&self.machine);
         Ok(())
     }
 }

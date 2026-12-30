@@ -8,7 +8,9 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use core_protocol::message::{MAX_PEER_ROWS, PeerReply, PeerRequest, RowOpen};
+use core_protocol::message::{
+    MAX_PEER_REPLY_FRAME, MAX_PEER_ROWS, PeerReply, PeerRequest, RowOpen,
+};
 
 use crate::node::{Caller, Inner, lock};
 use crate::{MAX_CONNECTIONS, PairOutcome, local, wire};
@@ -175,7 +177,7 @@ fn serve(inner: &Inner, id: u64, stream: TcpStream) {
             return;
         }
         session.set_deadline(Instant::now() + inner.idle);
-        if session.send(&as_sent(reply)).is_err() {
+        if session.send(&as_sent(&req, reply)).is_err() {
             inner.failed.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -194,7 +196,8 @@ fn pair(inner: &Inner, stream: TcpStream, deadline: Option<Instant>) {
         tried.set(Some(number));
         Some(code)
     };
-    let mut taken = None;
+    // The code was right and the machine is not paired all the same.
+    let mut refused = None;
     // This connection is the one its code is paired with.
     let claimed = Cell::new(false);
     let done = wire::pair_answer(stream, deadline, &inner.identity, take_code).and_then(|a| {
@@ -203,8 +206,14 @@ fn pair(inner: &Inner, stream: TcpStream, deadline: Option<Instant>) {
         }
         let mut store = lock(&inner.store);
         if store.by_name(&a.name).is_some_and(|p| p.key != a.key) {
-            taken = Some(a.name.clone());
+            refused = Some(PairOutcome::NameTaken(a.name.clone()));
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the name"));
+        }
+        if inner.is_full(&store, |key| *key == a.key) {
+            drop(store);
+            refused = Some(PairOutcome::Full(a.name.clone()));
+            let _ = a.refuse_full();
+            return Err(io::ErrorKind::QuotaExceeded.into());
         }
         // The node is stopping, or another attempt on the same code was
         // paired first: nothing is stored.
@@ -216,7 +225,7 @@ fn pair(inner: &Inner, stream: TcpStream, deadline: Option<Instant>) {
         store.add(&a.name, &a.key)?;
         drop(store);
         // A connection kept under the name may be to another key.
-        lock(&inner.kept).remove(&a.name);
+        inner.forget_kept(&a.name);
         let name = a.name.clone();
         // Paired here from now on, whether or not this arrives.
         let _ = a.confirm();
@@ -231,7 +240,7 @@ fn pair(inner: &Inner, stream: TcpStream, deadline: Option<Instant>) {
                 &inner.failed
             };
             count.fetch_add(1, Ordering::Relaxed);
-            Some(taken.map_or(PairOutcome::NoMatch, PairOutcome::NameTaken))
+            Some(refused.unwrap_or(PairOutcome::NoMatch))
         }
     };
     if let (Some(number), Some(outcome)) = (tried.get(), outcome) {
@@ -239,19 +248,34 @@ fn pair(inner: &Inner, stream: TcpStream, deadline: Option<Instant>) {
     }
 }
 
-/// An answer as it leaves this machine: at most [`MAX_PEER_ROWS`] rows,
-/// none of which opens anything.
-fn as_sent(reply: PeerReply) -> PeerReply {
+/// Bytes one row takes beside its texts, at most.
+const ROW_BYTES: usize = 512;
+
+/// An answer as it leaves this machine: the rows asked for at most, as
+/// many as one answer holds, none of which opens anything.
+fn as_sent(req: &PeerRequest, reply: PeerReply) -> PeerReply {
     let PeerReply::Rows {
         id,
         total,
         mut rows,
         text,
+        files,
     } = reply
     else {
         return reply;
     };
-    rows.truncate(MAX_PEER_ROWS as usize);
+    let asked = match req {
+        PeerRequest::Search { rows, .. } => (*rows).min(MAX_PEER_ROWS),
+        _ => 0,
+    };
+    rows.truncate(asked as usize);
+    let mut bytes = ROW_BYTES;
+    let held = rows.iter().take_while(|r| {
+        let line = r.line.as_ref().map_or(0, |l| l.text.len());
+        bytes += ROW_BYTES + r.name.len() + r.folder.len() + line;
+        bytes <= MAX_PEER_REPLY_FRAME
+    });
+    rows.truncate(held.count());
     for r in &mut rows {
         r.open = RowOpen::Nothing;
     }
@@ -260,5 +284,6 @@ fn as_sent(reply: PeerReply) -> PeerReply {
         total: total.max(rows.len() as u64),
         rows,
         text,
+        files,
     }
 }

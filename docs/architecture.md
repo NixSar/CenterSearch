@@ -423,10 +423,9 @@ ends that process.
   folder with its tick, a status that says what it is doing or why it is
   disabled, and its settings; and the stored text. Without encryption,
   turning on a plugin that works on files asks for the encryption first.
-- Network: sharing on and off, this computer's name and pairing code,
-  the paired computers and the others on the network. A paired computer's
-  rows show below the name results in a group under its name; see "Paired
-  machines".
+- Network: sharing on and off, the limits of paired computers and of their
+  rows, this computer's name and pairing code, the paired computers and the
+  others on the network; see "Paired machines".
 - Right-click menu: the user's own commands (`settings_page/commands.rs`).
 - A password box (`secret_text.rs`) gives egui dots only, so its undo
   history and the clipboard never hold the password. Passwords, key file
@@ -547,8 +546,8 @@ checks every message, answers pings and sends the rows.
   or 2 GB if that is more, and leaves no crash dump.
 - Searches: every search is sent to each search plugin that runs, next to
   the name search. The name rows come first; each plugin's rows (at most
-  100) follow under its name, then the search ends once all plugins and
-  all paired machines asked are in or out of time. A newer keystroke cancels it. A search of the text the
+  100) follow under its name, then the search ends once all plugins are in
+  or out of time. A newer keystroke cancels it. A search of the text the
   plugins were last asked for (a refresh, another order) does not ask
   them again; the window keeps their rows.
 - A plugin row opens a link (http or https) or a file by its full path on
@@ -600,17 +599,35 @@ Network; turned off, no port is open and nothing is announced.
   key are dropped, and at most 256 machines are kept.
 - Connections: a TCP port, the first free one of the 100 from 47470 on, kept in
   the settings until it is taken at a start; connections are taken only from local network addresses, at
-  most 8 at a time and at most 4 from one address that have not yet proven
+  most 64 at a time and at most 4 from one address that have not yet proven
   a paired key, which the first request that can be decrypted does. Each
   opens with a Noise IK handshake
   (`Noise_IK_25519_ChaChaPoly_BLAKE2s`) that must finish within 5 seconds;
   a key that is not paired gets no answer. Everything after it is
   encrypted. A connection silent for 60 seconds is closed.
 - A search goes to every paired, ticked machine that is online, with its
-  filters but the one by source, the saved searches it uses and its order. A
-  machine answers from its index with at most 200 rows and the full count,
-  within 3 seconds, or it is left out of that search. Its rows appear as a
-  group under its name and open nothing: a row's menu copies its name or path.
+  filters but the one by source, the saved searches it uses and its order. The
+  window asks for it apart from the local search (`TrayRequest::AskPeers`),
+  with an order of its own. A machine answers from its index with the rows
+  asked for (`peer_rows`, 50, at most 1,000) and the full count,
+  within 3 seconds, or it is left out of that search. The rows of all machines
+  are one table below the local results (`peer_table.rs`, `peer_view.rs`).
+- Pairing stops at `peers_max` machines (10, at most 32): the machine that is
+  full says so to the other, after the code was right.
+- Files: `PeerRequest::File` opens a file, asks for its pieces and closes it.
+  `files` in `peers.toml` says whether a machine may; it is off when missing
+  and is read for every request. The machine that has the file opens it as for
+  a preview, keeps one open for each machine, checks its size and date for
+  every piece and closes it after 60 seconds of silence
+  (`crates/service/src/copies.rs`, `crates/net-peer/src/sending.rs`). Pieces
+  are at most 1 MB, the last one with the SHA-256 of the file, over a
+  connection that serves nothing else.
+- The window writes the copy (`crates/ui-tray/src/copying.rs`), with the user's
+  own rights: a temporary file, on the list `copies.toml` before it is made,
+  which gets its name after size and checksum were right and never replaces
+  another. What the list still holds is deleted when a window starts. Opened
+  files are copied into `opened` in the index folder, which the service
+  empties at its start.
 - Messages have their own size caps: 64 KB for a request, 8 MB for an
   answer.
 - Windows: the access program adds two firewall rules for the user's service on
@@ -700,7 +717,7 @@ nothing else. The window makes no picture from a file itself.
   again once the service sees that computer.
 - Each connection and each paired computer has one preview at a time; a new
   one ends the one before. Nothing is written to disk.
-- Message layer version 34, machine protocol version 8.
+- Message layer version 35, machine protocol version 9.
 
 ## What is read from files
 

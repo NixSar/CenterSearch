@@ -14,6 +14,7 @@ mod listen;
 pub mod local;
 mod node;
 mod pairing;
+pub mod sending;
 mod store;
 mod wire;
 
@@ -32,7 +33,7 @@ pub use pairing::plain_code;
 pub const DEFAULT_PORT: u16 = 47470;
 
 /// Connections from other machines served at a time, at most.
-pub const MAX_CONNECTIONS: usize = 8;
+pub const MAX_CONNECTIONS: usize = 64;
 
 /// A connection silent for this long is closed.
 pub const IDLE: Duration = Duration::from_secs(60);
@@ -58,6 +59,8 @@ pub struct Config {
     pub announce: bool,
     /// [`IDLE`] in a release.
     pub idle: Duration,
+    /// Machines paired by code, at most; see [`Node::set_most`].
+    pub most: u32,
     pub answer: Answer,
 }
 
@@ -70,6 +73,8 @@ pub struct Machine {
     pub online: bool,
     /// "Include in search"; `false` for a machine not paired.
     pub on: bool,
+    /// "Allow copying files"; `false` for a machine not paired.
+    pub files: bool,
 }
 
 /// A pairing code shows for this long.
@@ -85,6 +90,8 @@ pub enum PairOutcome {
     /// The other machine held the code, but a machine of its name is
     /// paired under another key.
     NameTaken(String),
+    /// The other machine held the code, but the most are paired here.
+    Full(String),
 }
 
 /// The pairing code a machine shows.
@@ -110,6 +117,10 @@ pub enum PairError {
     NoMatch,
     /// A machine of this name is paired already.
     NameTaken,
+    /// The most are paired on this machine.
+    Full,
+    /// The most are paired on the other machine.
+    TheyAreFull,
     /// The paired machines could not be saved.
     NotSaved(String),
 }
@@ -123,6 +134,8 @@ pub struct Answered {
     pub rows: Vec<ResultRow>,
     /// Files found by their text are among the matches.
     pub text: bool,
+    /// Its files may be copied to this machine.
+    pub files: bool,
 }
 
 /// Connections from other machines since the node started.

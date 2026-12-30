@@ -43,6 +43,10 @@ const NOISE_PAIR: &str = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s";
 /// same key and has stored the other machine.
 const PAIRED: &[u8] = b"paired";
 
+/// What it sends in place of [`PAIRED`] when it has the most machines
+/// paired: it has stored nothing.
+const FULL: &[u8] = b"full";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Search,
@@ -347,7 +351,8 @@ fn meet(
 /// its key, whose short form is `hint`. Fails when it holds another code or
 /// none; the error is `NotConnected` when it gives no answer, as a machine
 /// that shows no code, or is another machine: it is told nothing of the
-/// code. `name` is this machine's, sent encrypted.
+/// code; `QuotaExceeded` when it holds the code and has the most machines
+/// paired. `name` is this machine's, sent encrypted.
 pub(crate) fn pair_ask(
     mut stream: TcpStream,
     deadline: Option<Instant>,
@@ -372,6 +377,9 @@ pub(crate) fn pair_ask(
     let n = noise
         .read_message(&last, &mut buf)
         .map_err(io::Error::other)?;
+    if &buf[..n] == FULL {
+        return Err(io::ErrorKind::QuotaExceeded.into());
+    }
     if &buf[..n] != PAIRED {
         return Err(invalid("not the end of a pairing"));
     }
@@ -438,11 +446,20 @@ impl Answered {
     /// Tells the other side that it is paired. The message has a time
     /// limit of its own, as the other side's wait for it has: storing the
     /// machine may have used up the handshake's.
-    pub fn confirm(mut self) -> io::Result<()> {
+    pub fn confirm(self) -> io::Result<()> {
+        self.end(PAIRED)
+    }
+
+    /// Tells the other side that it is not paired, as the most are.
+    pub fn refuse_full(self) -> io::Result<()> {
+        self.end(FULL)
+    }
+
+    fn end(mut self, word: &[u8]) -> io::Result<()> {
         let mut buf = vec![0u8; 64];
         let n = self
             .noise
-            .write_message(PAIRED, &mut buf)
+            .write_message(word, &mut buf)
             .map_err(io::Error::other)?;
         let limit = self.deadline.map(|_| Instant::now() + PAIRED_LIMIT);
         write_chunk(&mut self.stream, &buf[..n], limit)

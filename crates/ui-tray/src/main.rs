@@ -13,13 +13,16 @@
 // A release has no console window behind the search window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod copy_view;
 mod help_page;
 mod history_pane;
+mod peer_view;
 mod preview_text;
 mod preview_view;
 mod settings_page;
 mod shell;
 mod system_look;
+mod table;
 #[cfg(not(windows))]
 mod tray_process;
 
@@ -29,13 +32,14 @@ use std::time::{Duration, Instant};
 
 use std::ops::Range;
 
-use core_protocol::message::{MAX_PATH, ResultRow, RowOpen, Sort};
-use eframe::egui::{self, Align2, FontId, Key, Modifiers, Rect, Sense, Shape, Stroke, Vec2, pos2};
+use core_protocol::message::{ResultRow, RowOpen, Sort};
+use eframe::egui::{self, Align2, FontId, Key, Modifiers, Rect, Sense, Vec2, pos2};
 use shell::Action;
 use ui_tray::actions::custom::{self, CustomAction};
 use ui_tray::actions::store::{self, Actions};
 use ui_tray::actions::{self, Program, share};
 use ui_tray::appearance::{self, Accent, Theme};
+use ui_tray::copying::Item;
 use ui_tray::drag_out::{self, DragOut, Pull, Step};
 use ui_tray::history_view;
 use ui_tray::icons::{self, Icon};
@@ -308,6 +312,7 @@ fn main() -> eframe::Result<()> {
                 save_folder: file.save_folder.clone(),
                 saved_to: mpsc::channel(),
                 delete_asks: mpsc::channel(),
+                copies: copy_view::Copies::default(),
                 leave_running,
                 _single: single,
                 _tray: tray,
@@ -319,7 +324,6 @@ fn main() -> eframe::Result<()> {
                 preview_width: file.preview_width,
                 preview_shortcut: file.preview_shortcut,
                 preview_text: preview_text::TextView::new(file.preview_source),
-                peer_focus: None,
                 shortcut_capture: None,
                 shortcut_note: None,
                 notes,
@@ -332,6 +336,7 @@ fn main() -> eframe::Result<()> {
                 anchor: Anchor::default(),
                 page: 1,
                 widths: file.columns,
+                peer_widths: file.peer_columns,
                 file_path,
                 writable: loaded.writable,
                 file_problem: loaded.problem,
@@ -363,6 +368,7 @@ fn main() -> eframe::Result<()> {
                 asked_at: String::new(),
                 settings_shown: false,
                 plugin_edits: std::collections::HashMap::new(),
+                limit_edits: None,
                 confirm_link: None,
                 look: None,
                 saved: file,
@@ -475,6 +481,10 @@ enum RowAction {
     Link(String),
     /// A plugin row's file: shown to the user before it opens.
     PluginFile(String),
+    /// A paired computer's file, copied here first.
+    PeerOpen(Item),
+    /// Files of paired computers, into a folder the user chooses.
+    PeerCopy(Vec<Item>),
 }
 
 /// An entry of the main list's right-click menu, for the selected rows.
@@ -616,6 +626,8 @@ struct Window {
     /// Delete's items are sorted by drive on a thread of their own; the
     /// question comes back here.
     delete_asks: (Sender<DeleteAsk>, Receiver<DeleteAsk>),
+    /// The files of paired computers being copied.
+    copies: copy_view::Copies,
     /// Quitting does not ask the service to stop ([`LEAVE_SERVICE_RUNNING`]).
     leave_running: bool,
     _single: Option<single::Guard>,
@@ -633,9 +645,6 @@ struct Window {
     preview_width: f32,
     preview_shortcut: PreviewChoice,
     preview_text: preview_text::TextView,
-    /// The paired computer's row clicked last, with the computer's name,
-    /// until a row of the main list is chosen or the search changes.
-    peer_focus: Option<(String, ResultRow)>,
     /// "Change…" was pressed: the next key pressed is this new shortcut.
     shortcut_capture: Option<settings_page::Keys>,
     /// What Settings > General > Window says about the last key pressed
@@ -664,6 +673,8 @@ struct Window {
     page: u32,
     /// Column widths, shares of the row.
     widths: [f32; 4],
+    /// The same of the paired computers' table.
+    peer_widths: [f32; 5],
     file_path: Option<PathBuf>,
     /// `window.toml` may be written.
     writable: bool,
@@ -730,6 +741,8 @@ struct Window {
     /// Settings > Plugins: number and text settings while they are dragged
     /// or typed, by plugin and key.
     plugin_edits: std::collections::HashMap<(String, String), core_protocol::message::SettingValue>,
+    /// Settings > Network: the two limits while one is dragged or typed.
+    limit_edits: Option<(u32, u32)>,
     /// A plugin row's or a Markdown file's link (`true`), or a plugin row's
     /// file, shown to the user before it
     /// opens.
@@ -864,6 +877,8 @@ impl eframe::App for Window {
         {
             self.confirm_delete = Some(ask);
         }
+        self.follow_copies(&ctx);
+        self.model.peers.settle();
         self.model.tick(Instant::now());
         self.updates.take();
         // The selection stays only if the same file is still at its place,
@@ -902,6 +917,7 @@ impl eframe::App for Window {
         egui::Panel::top("search").show_inside(ui, |ui| self.top(ui));
         self.history_pane(ui);
         self.preview_pane(ui);
+        self.copies_panel(ui);
         egui::CentralPanel::default().show_inside(ui, |ui| {
             if self.help.open {
                 self.help_page(ui);
@@ -946,6 +962,7 @@ impl eframe::App for Window {
             self.write_searches();
         }
         self.write_history(true);
+        self.copies.window_gone(self.quitting);
         // Only Quit asks the service to stop. Not connected: there is no
         // service to ask, and nothing to wait for. A window opened next to a
         // service already running leaves it be.
@@ -984,7 +1001,7 @@ impl Window {
     fn fresh(&mut self) {
         self.selection.clear();
         self.selection_lost = false;
-        self.peer_focus = None;
+        self.model.peers.selection.clear();
         self.follow.forget();
         self.open_error = None;
     }
@@ -1072,7 +1089,7 @@ impl Window {
             self.selection
                 .set_focus(keys::moved(self.selection.focus(), m, total, self.page));
             self.follow.forget();
-            self.peer_focus = None;
+            self.model.peers.selection.clear();
             self.scroll_to = self.selection.focus();
         }
         if enter
@@ -1332,6 +1349,7 @@ impl Window {
         if !self.model.searching() {
             return;
         }
+        self.peer_table(ui);
         if !self.model.plugin_parts().is_empty() {
             egui::Panel::bottom("plugin-rows")
                 .resizable(true)
@@ -1348,34 +1366,14 @@ impl Window {
         }
         ui.weak(format::plural(self.model.total, "match", "matches"));
 
-        // One line of a row; a file found by its text has two, the matching
-        // line under the name.
-        let line_height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
-        let space = ui.spacing().item_spacing.y;
-        let step = line_height + space;
-        let width = ui.available_width();
-        let font = FontId::proportional(line_height - 6.0);
-        let text_color = ui.visuals().text_color();
-        let weak_color = ui.visuals().weak_text_color();
-
-        self.headings(ui, width, line_height, &font, weak_color);
+        let look = table::Look::of(ui);
+        let (line_height, space, step) = (look.line, look.space, look.step());
+        self.headings(ui, &look);
         ui.separator();
-        let edges = columns::edges(&self.widths, width);
-        let cell = |row: Rect, i: usize| {
-            Rect::from_min_max(
-                pos2(row.left() + edges[i], row.top()),
-                pos2(row.left() + edges[i + 1], row.bottom()),
-            )
-        };
+        let edges = columns::edges(&self.widths, look.width);
 
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        // A finger scrolls the rows; the mouse pulls them out.
-        if ui.input(|i| i.pointer.any_down() && !i.any_touches()) {
-            area = area.scroll_source(egui::scroll_area::ScrollSource {
-                drag: false,
-                ..Default::default()
-            });
-        }
+        // The mouse pulls the rows out.
+        let mut area = table::scroll_area(ui);
         let places = self.model.places(step, line_height);
         let kept = self.anchor.moved(&places, self.view.0);
         let top = kept.unwrap_or(self.view.0);
@@ -1390,6 +1388,7 @@ impl Window {
         let mut action = None;
         let mut chosen = None;
         let mut pressed = None;
+        let mut picked = false;
         let output = area.show_viewport(ui, |ui, viewport| {
             let places = self.model.places(step, line_height);
             ui.set_height((places.top(u32::MAX) as f32 - space).max(0.0));
@@ -1406,69 +1405,16 @@ impl Window {
             let zone = localtime::Zone::now();
             for (i, height) in seen.zip(heights) {
                 let (rect, response) =
-                    ui.allocate_exact_size(Vec2::new(width, height), Sense::CLICK);
+                    ui.allocate_exact_size(Vec2::new(look.width, height), Sense::CLICK);
                 let selected = self.selection.contains(i);
-                if selected {
-                    ui.painter()
-                        .rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
-                } else if response.hovered() {
-                    ui.painter()
-                        .rect_filled(rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
-                }
+                table::fill(ui, rect, selected, response.hovered());
                 let Some(row) = self.model.row(i) else {
                     continue;
                 };
-                let modified = row.modified.0;
-                // A cut row shows "..." where it was cut: the folder
-                // when it is at the limit, otherwise the name.
-                let folder_cut = row.cut && row.folder.len() + 4 > MAX_PATH;
-                let cells = [
-                    if row.cut && !folder_cut {
-                        format!("{}...", row.name)
-                    } else {
-                        row.name.clone()
-                    },
-                    if folder_cut {
-                        format!("{}...", row.folder)
-                    } else {
-                        row.folder.clone()
-                    },
-                    if row.is_dir {
-                        String::new()
-                    } else {
-                        format::size(row.size)
-                    },
-                    format::date(modified, zone.offset_at(modified)),
-                ];
-                // The cells are on the row's first line.
-                let top = Rect::from_min_size(rect.min, Vec2::new(rect.width(), line_height));
-                if let Some(found) = &row.line {
-                    let under = top.translate(Vec2::new(0.0, line_height));
-                    match_line(
-                        ui,
-                        under.shrink2(Vec2::new(16.0, 0.0)),
-                        found,
-                        &font,
-                        [weak_color, text_color],
-                    );
-                }
-                for (c, text) in cells.into_iter().enumerate() {
-                    let cell = cell(top, c);
-                    // A selected row is in full text color: its fill is
-                    // made for that color.
-                    let color = if c == 0 || selected {
-                        text_color
-                    } else {
-                        weak_color
-                    };
-                    ui.painter_at(cell.shrink2(Vec2::new(4.0, 0.0))).text(
-                        cell.left_center() + Vec2::new(4.0, 0.0),
-                        Align2::LEFT_CENTER,
-                        text,
-                        font.clone(),
-                        color,
-                    );
-                }
+                let cells = table::cells(row, &zone);
+                let cells = cells.iter().map(String::as_str);
+                let line = row.line.as_ref();
+                table::texts(ui, &look, &edges, rect, cells, line, selected);
                 // Also counted when the row's file is not the one clicked before.
                 let again = response.clicked() && self.clicks.again(row);
                 if response.clicked() {
@@ -1481,14 +1427,14 @@ impl Window {
                         self.selection.click(i);
                     }
                     self.follow.forget();
-                    self.peer_focus = None;
+                    picked = true;
                 }
                 if drag_out::pressed(ui, &response) {
                     pressed = Some(i);
                 }
                 if response.secondary_clicked() {
                     self.selection.right_click(i);
-                    self.peer_focus = None;
+                    picked = true;
                     self.follow.forget();
                 }
                 let path = Path::new(&row.folder).join(&row.name);
@@ -1496,7 +1442,7 @@ impl Window {
                     // On the path column: the folder the entry is in.
                     let on_path = response
                         .interact_pointer_pos()
-                        .is_some_and(|p| cell(rect, 1).contains(p));
+                        .is_some_and(|p| table::cell(rect, &edges, 1).contains(p));
                     action = Some(if row.cut {
                         RowAction::TooLong
                     } else if on_path {
@@ -1512,6 +1458,9 @@ impl Window {
                 });
             }
         });
+        if picked {
+            self.model.peers.selection.clear();
+        }
         self.view = (output.state.offset.y, output.inner_rect.height());
         let places = self.model.places(step, line_height);
         self.anchor = Anchor::new(&places, self.view.0);
@@ -1641,7 +1590,7 @@ impl Window {
             }
             self.follow.forget();
         }
-        self.peer_focus = None;
+        self.model.peers.selection.clear();
         if self.selection.count() > MAX_ACTION_ROWS {
             self.drag.refuse();
             self.open_error = Some(format!(
@@ -1885,75 +1834,32 @@ impl Window {
     /// click opens a row's file, or shows its link before it opens.
     fn plugin_parts(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
-        let mut focus = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for part in self.model.plugin_parts() {
                     egui::CollapsingHeader::new(part.heading())
-                        .id_salt(("plugin-part", part.machine, &part.name))
+                        .id_salt(("plugin-part", &part.name))
                         .default_open(true)
                         .show(ui, |ui| {
                             for row in &part.rows {
-                                let in_focus = part.machine
-                                    && self.peer_focus.as_ref().is_some_and(|(m, r)| {
-                                        *m == part.name
-                                            && (&r.folder, &r.name) == (&row.folder, &row.name)
-                                    });
                                 let response = ui.horizontal(|ui| {
-                                    let mut name = egui::RichText::new(&row.name);
-                                    if in_focus {
-                                        name = name
-                                            .background_color(ui.visuals().selection.bg_fill)
-                                            .color(ui.visuals().text_color());
-                                    }
-                                    let r = ui.add(
-                                        egui::Label::new(name).truncate().sense(Sense::click()),
-                                    );
+                                    let name = egui::Label::new(&row.name);
+                                    let r = ui.add(name.truncate().sense(Sense::click()));
                                     ui.weak(&row.folder);
                                     r
                                 });
                                 let r = response.inner;
-                                if part.machine && (r.clicked() || r.secondary_clicked()) {
-                                    focus = Some((part.name.clone(), row.clone()));
-                                }
-                                // A file a machine found by its text:
-                                // the matching line under its name.
-                                if let Some(found) = &row.line {
-                                    let height = ui.text_style_height(&egui::TextStyle::Body);
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        Vec2::new(ui.available_width(), height),
-                                        Sense::hover(),
-                                    );
-                                    match_line(
-                                        ui,
-                                        rect.shrink2(Vec2::new(16.0, 0.0)),
-                                        found,
-                                        &FontId::proportional(height - 2.0),
-                                        [ui.visuals().weak_text_color(), ui.visuals().text_color()],
-                                    );
-                                }
                                 let open = match &row.open {
                                     RowOpen::Path(p) => Some(RowAction::PluginFile(p.clone())),
                                     RowOpen::Link(l) => Some(RowAction::Link(l.clone())),
-                                    RowOpen::Own | RowOpen::Nothing => None,
+                                    RowOpen::Own | RowOpen::Copy | RowOpen::Nothing => None,
                                 };
                                 let again = r.clicked() && self.clicks.again(row);
                                 if r.double_clicked() && again {
                                     action = open.clone();
                                 }
                                 r.context_menu(|ui| {
-                                    // A paired machine's row opens nothing
-                                    // here: its name and path are copied.
-                                    if part.machine {
-                                        if ui.button("Copy name").clicked() {
-                                            action = Some(RowAction::Copy(row.name.clone()));
-                                        }
-                                        if ui.button("Copy full path").clicked() {
-                                            action = Some(RowAction::Copy(model::full_path(row)));
-                                        }
-                                        return;
-                                    }
                                     ui.add_enabled_ui(open.is_some(), |ui| {
                                         if ui.button("Open").clicked() {
                                             action = open.clone();
@@ -1967,11 +1873,6 @@ impl Window {
                         });
                 }
             });
-        if focus.is_some() {
-            self.selection.clear();
-            self.follow.forget();
-            self.peer_focus = focus;
-        }
         if let Some(a) = action {
             self.do_row(ui.ctx(), a);
         }
@@ -2243,81 +2144,22 @@ impl Window {
 
     /// The column headings: a click sorts by that column, again reverses
     /// it; the edges between them can be dragged.
-    fn headings(
-        &mut self,
-        ui: &mut egui::Ui,
-        width: f32,
-        height: f32,
-        font: &FontId,
-        color: egui::Color32,
-    ) {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-        let edges = columns::edges(&self.widths, width);
+    fn headings(&mut self, ui: &mut egui::Ui, look: &table::Look) {
         let sort = self.model.sort();
-        let id = ui.id().with("headings");
-        for (i, heading) in columns::HEADINGS.into_iter().enumerate() {
-            let cell = Rect::from_min_max(
-                pos2(rect.left() + edges[i], rect.top()),
-                pos2(rect.left() + edges[i + 1], rect.bottom()),
-            );
-            let response = ui.interact(cell, id.with(i), Sense::click());
-            let painter = ui.painter_at(cell);
-            let text = painter.text(
-                cell.left_center() + Vec2::new(4.0, 0.0),
-                Align2::LEFT_CENTER,
-                heading,
-                font.clone(),
-                if response.hovered() {
-                    ui.visuals().text_color()
-                } else {
-                    color
-                },
-            );
-            if sort.key == columns::KEYS[i] {
-                // A small triangle: up for A to Z, down for Z to A.
-                let c = pos2(text.right() + 9.0, cell.center().y);
-                let (tip, base) = if sort.descending {
-                    (3.0, -3.0)
-                } else {
-                    (-3.0, 3.0)
-                };
-                painter.add(Shape::convex_polygon(
-                    vec![
-                        pos2(c.x, c.y + tip),
-                        pos2(c.x - 4.0, c.y + base),
-                        pos2(c.x + 4.0, c.y + base),
-                    ],
-                    color,
-                    Stroke::NONE,
-                ));
-            }
-            if response.clicked() {
-                self.model
-                    .set_sort(columns::next_sort(sort, columns::KEYS[i]));
-            }
+        let by = columns::KEYS.iter().position(|k| *k == sort.key);
+        let sorted = by.map(|i| (i, sort.descending));
+        let edges = columns::edges(&self.widths, look.width);
+        let used = table::headings(ui, look, &columns::HEADINGS, &edges, sorted);
+        if let Some(i) = used.clicked {
+            self.model
+                .set_sort(columns::next_sort(sort, columns::KEYS[i]));
         }
-        // The handles sit over the edges, after the headings, so they win.
-        for edge in 0..3 {
-            let x = rect.left() + edges[edge + 1];
-            let handle = Rect::from_center_size(pos2(x, rect.center().y), Vec2::new(8.0, height));
-            let response = ui.interact(handle, id.with(("edge", edge)), Sense::drag());
-            // Linux: setting this cursor stops the window drawing (KDE
-            // Plasma on Wayland), so the arrow stays.
-            if cfg!(windows) && (response.hovered() || response.dragged()) {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            }
-            if response.dragged() && width > 0.0 {
-                self.widths = columns::resize(self.widths, edge, response.drag_delta().x / width);
-            }
-            // Kept for the saved search in the box, when it keeps columns.
-            if response.drag_stopped() {
-                self.model.remember_columns(self.widths);
-            }
-            ui.painter().vline(
-                x,
-                rect.y_range(),
-                ui.visuals().widgets.noninteractive.bg_stroke,
-            );
+        if let Some((edge, by)) = used.dragged {
+            self.widths = columns::resize(self.widths, edge, by);
+        }
+        // Kept for the saved search in the box, when it keeps columns.
+        if used.let_go {
+            self.model.remember_columns(self.widths);
         }
     }
 
@@ -2362,6 +2204,8 @@ impl Window {
             RowAction::Copy(text) => copy_text(ctx, text),
             RowAction::Link(link) => self.confirm_link = Some((link, true)),
             RowAction::PluginFile(path) => self.confirm_link = Some((path, false)),
+            RowAction::PeerOpen(item) => self.open_from_peer(ctx, item),
+            RowAction::PeerCopy(items) => self.copy_from_peers(ctx, items),
             RowAction::TooLong => {
                 self.open_error = Some(
                     "The name or path of this result is too long to open it here: the limit is 1 KB for a name and 32 KB for a path. Open it in your file manager."
@@ -2471,6 +2315,7 @@ impl Window {
         let sort = self.model.sort();
         let mut f = WindowFile {
             columns: self.widths,
+            peer_columns: self.peer_widths,
             sort: sort.key,
             descending: sort.descending,
             remember: self.remember,

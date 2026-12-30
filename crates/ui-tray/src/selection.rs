@@ -92,6 +92,31 @@ impl Selection {
         self.focus
     }
 
+    /// Where the last click was.
+    pub fn anchor(&self) -> Option<u32> {
+        self.anchor
+    }
+
+    /// The same rows after they moved: `to` gives each one's place now,
+    /// `None` for one that is gone.
+    pub fn moved(&self, to: impl Fn(u32) -> Option<u32>) -> Self {
+        let mut now = Self {
+            ranges: Vec::new(),
+            anchor: self.anchor.and_then(&to),
+            focus: self.focus.and_then(&to),
+        };
+        let places = self.ranges.iter().cloned().flatten();
+        let mut places: Vec<u32> = places.filter_map(&to).collect();
+        places.sort_unstable();
+        for i in places {
+            match now.ranges.last_mut() {
+                Some(last) if last.end == i => last.end += 1,
+                _ => now.ranges.push(i..i + 1),
+            }
+        }
+        now
+    }
+
     /// The selected row when exactly one is selected.
     pub fn single(&self) -> Option<u32> {
         match self.ranges.as_slice() {

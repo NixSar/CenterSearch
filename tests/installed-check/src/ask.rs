@@ -18,6 +18,13 @@
 //! peers                     the computers seen, one a line
 //! code                      shows a pairing code
 //! pair <computer>           pairs with it; the code on the input
+//! limits <most> <rows>      the two numbers of Settings > Network
+//! allow <computer> on|off   "Allow copying files"
+//! copy <computer> <name> <folder> [<MB>]
+//!                           copies the file as the window does; cancelled
+//!                           once so many MB are there
+//! open <computer> <name>    the same into the folder of opened files; the
+//!                           file is not opened
 //! ```
 
 use std::io::Read;
@@ -26,6 +33,8 @@ use std::time::{Duration, Instant};
 use centersearch_tests::ocr_flow::{self, Client};
 use core_protocol::images::{Password, Protection};
 use core_protocol::message::{ShareSignIn, SourceState, TrayRequest};
+use ui_tray::copying::unfinished_files::UnfinishedFiles;
+use ui_tray::copying::{Copying, Goal, Item};
 
 const READ: Duration = Duration::from_secs(300);
 const NOTICED: Duration = Duration::from_secs(90);
@@ -84,6 +93,57 @@ fn until(client: &mut Client, text: &str, there: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Copies the paired computer's file as the window does, and says how it
+/// went. Cancelled once `cancel_at` bytes are there.
+fn copy(
+    client: &mut Client,
+    machine: &str,
+    name: &str,
+    goal: Goal,
+    cancel_at: Option<u64>,
+) -> Result<(), String> {
+    let found = client.search_peers(name);
+    let (_, row) = found
+        .iter()
+        .find(|(m, row)| m == machine && row.name == name)
+        .ok_or("that computer does not find the file")?;
+    let start = Instant::now();
+    let list = UnfinishedFiles::of_user().map_err(|e| e.to_string())?;
+    let copying = Copying::start(vec![Item::of(machine, row)], goal, list, || {})
+        .map_err(|e| e.to_string())?;
+    let mut said = 0;
+    let (mut done, mut since) = (0, Instant::now());
+    let outcome = loop {
+        if let Some(outcome) = copying.outcome() {
+            break outcome;
+        }
+        let now = copying.progress();
+        if now.done != done {
+            if since.elapsed() > Duration::from_secs(1) {
+                println!("nothing for {:.1} s", since.elapsed().as_secs_f32());
+            }
+            (done, since) = (now.done, Instant::now());
+        }
+        if now.done / (256 << 20) > said {
+            said = now.done / (256 << 20);
+            println!("{}", ui_tray::copying::line(&now, copying.opens));
+        }
+        if cancel_at.is_some_and(|at| now.done >= at) {
+            copying.cancel();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    for (name, why) in &outcome.failed {
+        println!("{name}: {why}");
+    }
+    if let Some(file) = &outcome.open {
+        println!("would open {}", file.display());
+    }
+    let done = copying.progress().done;
+    println!("{done} bytes in {:.1} s", start.elapsed().as_secs_f32());
+    Ok(())
+}
+
 pub fn ask(client: &mut Client, args: &[&str]) -> Result<(), String> {
     match args {
         ["index"] => {
@@ -102,10 +162,13 @@ pub fn ask(client: &mut Client, args: &[&str]) -> Result<(), String> {
             wait_until_read(client);
         }
         ["find", text] => {
-            let (own, theirs) = client.search(text);
-            for (rows, whose) in [(own, "here"), (theirs, "paired")] {
-                println!("{whose}: {}", rows.len());
-                rows.iter().for_each(|(name, _)| println!("  {name}"));
+            let (own, _) = client.search(text);
+            println!("here: {}", own.len());
+            own.iter().for_each(|(name, _)| println!("  {name}"));
+            let theirs = client.search_peers(text);
+            println!("paired: {}", theirs.len());
+            for (machine, row) in theirs {
+                println!("  {} {} {:?} {machine}", row.name, row.size, row.open);
             }
         }
         ["documents"] => {
@@ -183,6 +246,30 @@ pub fn ask(client: &mut Client, args: &[&str]) -> Result<(), String> {
                 machine: (*machine).into(),
                 code,
             })?;
+        }
+        ["limits", most, rows] => {
+            let number = |text: &str| text.parse().map_err(|_| "not a number".to_owned());
+            let (machines, rows) = (number(most)?, number(rows)?);
+            client.command(|id| TrayRequest::SetPeerLimits { id, machines, rows })?;
+        }
+        ["allow", machine, on @ ("on" | "off")] => {
+            client.command(|id| TrayRequest::SetMachineFiles {
+                id,
+                machine: (*machine).into(),
+                on: *on == "on",
+            })?;
+        }
+        ["copy", machine, name, folder, at @ ..] => {
+            let at = match at {
+                [] => None,
+                [mb] => Some(mb.parse::<u64>().map_err(|_| "not a number")? << 20),
+                _ => return Err("unknown question".into()),
+            };
+            copy(client, machine, name, Goal::Folder(folder.into()), at)?;
+        }
+        ["open", machine, name] => {
+            let folder = client.status().index_folder.into();
+            copy(client, machine, name, Goal::Open(folder), None)?;
         }
         _ => return Err("unknown question".into()),
     }
