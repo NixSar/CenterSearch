@@ -15,7 +15,8 @@ use crate::packed::pack;
 use crate::records::{FileRecord, Image, Task, TextRecord, Work, WorkState};
 use crate::search::TextOf;
 use crate::store::{
-    CATS, FILES, Got, PATHS, Reads, SEARCH, TAGS, TEXT, Tab, Unlocked, del, id_key, id_of,
+    CATS, DELETED_KEY, FILES, Got, META, PATHS, Reads, SEARCH, TAGS, TEXT, Tab, Unlocked, del,
+    id_key, id_of, put,
 };
 use crate::words::Changes;
 use crate::work::anew;
@@ -41,6 +42,8 @@ pub(crate) struct Write<'a> {
     text_of: Vec<(u64, TextOf)>,
     /// The files whose text is another now.
     texts: Changes,
+    /// Records of a file are gone.
+    deleted: bool,
 }
 
 fn tab_of(n: u8) -> &'static Tab {
@@ -61,6 +64,7 @@ impl<'a> Write<'a> {
             cut: Vec::new(),
             text_of: Vec::new(),
             texts: Changes::new(),
+            deleted: false,
         }
     }
 
@@ -91,6 +95,9 @@ impl<'a> Write<'a> {
 
     pub(crate) fn commit(mut self) -> io::Result<()> {
         self.write_held()?;
+        if self.deleted {
+            put(&self.tx, META, DELETED_KEY, &[])?;
+        }
         self.un.words.write(&self.tx, &self.keys, &self.texts)?;
         self.tx.commit().map_err(io::Error::other)?;
         self.un.words.take(&self.texts);
@@ -170,6 +177,7 @@ impl<'a> Write<'a> {
     /// The files of a group whose block is refused are not known any more:
     /// the next look at the folders takes them for new.
     pub(crate) fn forget_group(&mut self, group: u64) -> io::Result<()> {
+        self.deleted = true;
         self.held.retain(|(_, at), _| at.group != group);
         self.text_changed(group, u64::MAX, false);
         let (from, to) = blocks::group_range(group);
@@ -393,6 +401,7 @@ impl<'a> Write<'a> {
     }
 
     pub(crate) fn drop_text(&mut self, id: u64) -> io::Result<()> {
+        self.deleted = true;
         self.text_changed(id / MEMBERS, bit(id), false);
         if self.is_alone(id)? {
             self.remove_block(&TEXT, At::alone(id))?;

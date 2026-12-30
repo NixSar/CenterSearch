@@ -611,7 +611,7 @@ fn speed_of_the_index() {
     }
     db.flush().unwrap();
     let size = || fs::metadata(folder.0.join(FILE)).unwrap().len() >> 20;
-    db.tidy().unwrap();
+    db.tidy(&|| true).unwrap();
     println!(
         "{} MB of text stored in {:?}, {} MB",
         bytes >> 20,
@@ -626,7 +626,7 @@ fn speed_of_the_index() {
         db.indexed().unwrap()
     );
     db.flush().unwrap();
-    db.tidy().unwrap();
+    db.tidy(&|| true).unwrap();
     println!("{} MB with the index", size());
     let two = format!("{} {}", vocabulary[9], vocabulary[11]);
     for needle in ["abc", vocabulary[5].as_str(), "qqqqqq", "e", &two] {

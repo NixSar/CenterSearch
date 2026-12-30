@@ -433,7 +433,7 @@ impl Images {
     }
 
     /// The store's file is for the system account only.
-    fn secure_store(&self, shared: &Shared) {
+    pub(crate) fn secure_store(&self, shared: &Shared) {
         if self.secure
             && let Err(e) = crate::sys::secure_file(&self.data.join(media_db::FILE))
         {
@@ -567,6 +567,8 @@ impl Images {
         let mut st = self.state();
         st.unlocked();
         st.gone = None;
+        // The earlier wrapped key leaves the file now.
+        st.tidy_at = None;
         drop(st);
         shared
             .plugins
@@ -862,41 +864,76 @@ fn convert(shared: &Shared, db: &MediaDb) {
     }
 }
 
-/// Cleans up the store's file once everything is read.
+/// Cleans up the store's file: at once when something is to leave it, and
+/// otherwise when that is due, once everything is read.
 fn tidy(shared: &Shared, picked: &[Picked]) {
+    let images = &shared.images;
     let (db, at, unread) = {
         let st = shared.images.state();
         // Files that cannot be opened for now are none to wait for.
         let at_rest = |kind| st.queue.as_ref().is_some_and(|q| q.at_rest(kind));
         let kinds = picked.iter().map(|p| p.kind);
         let unread: Vec<WorkKind> = kinds.filter(|kind| !at_rest(*kind)).collect();
-        (st.db.clone().filter(|db| !db.locked()), st.tidy_at, unread)
+        (st.db.clone(), st.tidy_at, unread)
     };
     let Some(db) = db else {
         return;
     };
-    let waits = |task| !matches!(db.next(task, None), Ok(None));
-    if at.is_some_and(|at| Instant::now() < at)
-        || db.index_due()
-        || unread.iter().any(|kind| match kind {
-            WorkKind::Ocr => waits(Task::Ocr),
-            WorkKind::Text => waits(Task::Text),
-            WorkKind::Tag | WorkKind::Faces => false,
-        })
-    {
+    if at.is_some_and(|at| Instant::now() < at) {
         return;
     }
-    let wait = match db.tidy() {
-        Ok(false) => TIDY_LOOK,
-        Ok(true) => TIDY_AGAIN,
-        Err(e) => {
-            shared
-                .log
-                .warn(format!("the stored text's file not cleaned up: {e}"));
-            TIDY_AGAIN
-        }
+    let waits = |task| !matches!(db.next(task, None), Ok(None));
+    let busy = || {
+        db.locked()
+            || db.index_due()
+            || unread.iter().any(|kind| match kind {
+                WorkKind::Ocr => waits(Task::Ocr),
+                WorkKind::Text => waits(Task::Text),
+                WorkKind::Tag | WorkKind::Faces => false,
+            })
     };
-    shared.images.state().tidy_at = Some(Instant::now() + wait);
+    if !db.clean_now() && busy() {
+        return;
+    }
+    // Asked once, when a copy begins: it is no larger than the file.
+    let room = std::cell::OnceCell::new();
+    let enough = || {
+        let size = file_size(&images.data.join(media_db::FILE));
+        !crate::sys::free_bytes(&images.data).is_ok_and(|free| free < size)
+    };
+    let mut done =
+        db.tidy(&|| !shared.stopping.load(Ordering::SeqCst) && *room.get_or_init(enough));
+    if room.get() == Some(&false) {
+        done = Err(io::Error::from(io::ErrorKind::StorageFull).into());
+    }
+    if !matches!(done, Ok(false)) {
+        images.secure_store(shared);
+    }
+    let mut st = images.state();
+    if let Err(e) = &done
+        && !matches!(e, media_db::Error::Stopped)
+    {
+        shared
+            .log
+            .warn(format!("the stored text's file not cleaned up: {e}"));
+        // Not even the present file could be opened again.
+        if db.protection().is_err() {
+            return st.store_failed(shared, &e.to_string());
+        }
+    }
+    st.tidy_at = Some(Instant::now() + tidy_wait(&done, db.clean_now()));
+}
+
+/// How long until the next look at the store's file. `again`: something is
+/// to leave it at once, since the password was changed meanwhile or it was
+/// being read.
+fn tidy_wait(done: &media_db::Result<bool>, again: bool) -> Duration {
+    match done {
+        Ok(true) if again => Duration::ZERO,
+        Err(media_db::Error::Stopped) => Duration::ZERO,
+        Ok(false) => TIDY_LOOK,
+        Ok(true) | Err(_) => TIDY_AGAIN,
+    }
 }
 
 /// The images thread.
@@ -2291,6 +2328,18 @@ mod tests {
         assert!(st.convert_at.is_none() && st.store_problem.is_none());
         drop(db);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_password_changed_during_a_clean_up_brings_the_next_one_forward() {
+        let stopped = Err(media_db::Error::Stopped);
+        assert_eq!(tidy_wait(&stopped, true), Duration::ZERO);
+        assert_eq!(tidy_wait(&Ok(true), true), Duration::ZERO);
+        assert_eq!(tidy_wait(&Ok(true), false), TIDY_AGAIN);
+        // Something reads it, or the drive is full.
+        assert_eq!(tidy_wait(&Ok(false), true), TIDY_LOOK);
+        let full = io::Error::from(io::ErrorKind::StorageFull);
+        assert_eq!(tidy_wait(&Err(full.into()), true), TIDY_AGAIN);
     }
 
     #[test]

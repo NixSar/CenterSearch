@@ -390,7 +390,7 @@ fn speed(name: &str, count: usize, search_limit: Duration) {
     let middle = searches[2];
     let file_mb = std::fs::metadata(dir.join(FILE)).map_or(0, |m| m.len()) / (1024 * 1024);
     let one = Instant::now();
-    assert!(db.tidy().unwrap());
+    assert!(db.tidy(&|| true).unwrap());
     let tidied = one.elapsed();
     let tidy_mb = std::fs::metadata(dir.join(FILE)).map_or(0, |m| m.len()) / (1024 * 1024);
     say(&format!(

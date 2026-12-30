@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Deleted text and an earlier password or key file no longer stay in the file
+  of the stored text: it is cleaned up at once after a new password or after
+  deleting everything, and within a week after files are deleted.
+
 ## 1.0.0
 
 The first release.

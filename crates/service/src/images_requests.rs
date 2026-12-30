@@ -120,11 +120,14 @@ fn delete_all(shared: &Shared) -> Result<(), String> {
     // In this order: a conversion may end in between.
     if db.to_convert() || !db.locked() {
         db.delete_all().map_err(failed)?;
+        // A new file may be in its place.
+        shared.images.secure_store(shared);
         shared.images.state().convert_anew();
         shared.images.want_pass();
         return Ok(());
     }
     db.reset().map_err(failed)?;
+    shared.images.secure_store(shared);
     shared.images.state().convert_anew();
     shared.peers.forget_text_keys();
     let _ = fs::remove_file(shared.images.key_path());

@@ -171,7 +171,7 @@ impl MediaDb {
             copy(&file, &to, &keys, &go_on)?;
             drop(file);
             to.flush()?;
-            to.tidy()?;
+            to.shrink()?;
             Ok(())
         });
         if let Err(e) = copied {

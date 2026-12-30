@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 
 use core_protocol::message::{ImageId, MAX_LABEL, MAX_WORK_TEXT};
-use redb::{ReadTransaction, WriteTransaction};
+use redb::WriteTransaction;
 
 use crate::blocks::{Blocks, Last};
 use crate::change::Write;
@@ -14,8 +14,8 @@ use crate::records::{
     WorkState,
 };
 use crate::store::{
-    CATS, DESCRIBED, Def, Got, META, MediaDb, NEXT_KEY, PATHS, Reads, TAGS, VECTORS, del, id_key,
-    id_of, put, read, write,
+    CATS, DESCRIBED, Def, Got, META, MediaDb, NEXT_KEY, PATHS, Reader, Reads, TAGS, VECTORS, del,
+    id_key, id_of, put, read, write,
 };
 use crate::work::anew;
 use crate::{Error, Result};
@@ -702,7 +702,7 @@ impl MediaDb {
 /// Reads the texts of files; those next to each other are opened at once.
 pub struct Texts<'a> {
     db: &'a MediaDb,
-    blocks: Blocks<ReadTransaction>,
+    blocks: Blocks<Reader>,
 }
 
 impl Texts<'_> {

@@ -5,13 +5,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use redb::{
     Database, DatabaseError, Durability, ReadTransaction, ReadableTable, ReadableTableMetadata,
-    StorageError, TableDefinition, WriteTransaction,
+    StorageError, TableDefinition, TableHandle as _, WriteTransaction,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -108,6 +108,12 @@ pub(crate) const NEXT_KEY: &[u8] = b"next";
 /// How large the file was after it was last cleaned up, and how many
 /// files it held.
 const SIZE_KEY: &[u8] = b"size";
+/// When it was last cleaned up, or begun.
+pub(crate) const CLEANED_KEY: &[u8] = b"cleaned";
+/// There once an earlier wrapped key or all records are to leave the file.
+pub(crate) const CLEAN_NOW_KEY: &[u8] = b"clean now";
+/// There once files were deleted, whose records are to leave the file.
+pub(crate) const DELETED_KEY: &[u8] = b"deleted";
 
 pub(crate) fn other<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
     io::Error::other(e)
@@ -174,6 +180,36 @@ macro_rules! reads {
 
 reads!(ReadTransaction);
 reads!(WriteTransaction);
+
+/// Reads the file as it was at one moment. The file is not replaced while
+/// there is one.
+pub(crate) struct Reader {
+    // Ends before it is no longer counted.
+    tx: ReadTransaction,
+    _counted: Arc<()>,
+}
+
+impl std::ops::Deref for Reader {
+    type Target = ReadTransaction;
+
+    fn deref(&self) -> &ReadTransaction {
+        &self.tx
+    }
+}
+
+impl Reads for Reader {
+    fn get(&self, def: Def, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        self.tx.get(def, key)
+    }
+
+    fn range(&self, def: Def, from: &[u8], to: &[u8]) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.tx.range(def, from, to)
+    }
+
+    fn keys(&self, def: Def) -> io::Result<Vec<Vec<u8>>> {
+        self.tx.keys(def)
+    }
+}
 
 pub(crate) fn put(tx: &WriteTransaction, def: Def, key: &[u8], value: &[u8]) -> io::Result<()> {
     let mut table = tx.open_table(def).map_err(other)?;
@@ -266,6 +302,11 @@ pub struct MediaDb {
     pub(crate) writing: Mutex<Instant>,
     /// Changes made since they were last forced to the disk.
     unforced: AtomicU32,
+    /// Changes begun, and requests that a copy being made ends: it holds
+    /// only what was there when it was begun.
+    begun: AtomicU64,
+    /// Held by every [`Reader`].
+    readers: Arc<()>,
 }
 
 /// A change begun this long after changes were last forced to the disk
@@ -277,6 +318,11 @@ const FORCE_AFTER: Duration = Duration::from_secs(5);
 const FORCE_EVERY: u32 = 128;
 /// A file is cleaned up when it has grown by half and by this much.
 const GROWN: u64 = 1024 * 1024;
+/// Records of deleted files leave the file at most this often, in seconds.
+const CLEAN_EVERY: u64 = 7 * 24 * 60 * 60;
+/// Bytes copied in one change, and the memory it may take.
+const COPIED: usize = 16 * 1024 * 1024;
+const COPY_MEMORY: usize = 64 * 1024 * 1024;
 
 /// What a change of records holds while it is made.
 pub(crate) type Writer<'a> = (MutexGuard<'a, Instant>, MutexGuard<'a, Option<Unlocked>>);
@@ -298,6 +344,25 @@ fn patiently<T, E>(
         std::thread::sleep(Duration::from_millis(100));
     }
     step()
+}
+
+/// Gives the drive back what the file does not use, and writes down how
+/// large it is now, how many files it holds and when that was.
+fn shrink(file: &mut Database, path: &Path, files: u64, now: u64) -> Result<()> {
+    while file.compact().map_err(other)? {}
+    let size = fs::metadata(path)?.len();
+    let tx = file.begin_write().map_err(other)?;
+    put(&tx, META, SIZE_KEY, &[id_key(size), id_key(files)].concat())?;
+    put(&tx, META, CLEANED_KEY, &id_key(now))?;
+    tx.commit().map_err(other)?;
+    Ok(())
+}
+
+/// Seconds since 1970.
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn empty() -> io::Result<Database> {
@@ -420,6 +485,8 @@ impl MediaDb {
                 None => {
                     meta.insert(FORMAT_KEY, FORMAT.to_be_bytes().as_slice())
                         .map_err(broken)?;
+                    meta.insert(CLEANED_KEY, id_key(now()).as_slice())
+                        .map_err(broken)?;
                 }
                 Some(bytes) => {
                     let number: [u8; 4] =
@@ -464,6 +531,8 @@ impl MediaDb {
             state: Mutex::new(None),
             writing: Mutex::new(Instant::now()),
             unforced: AtomicU32::new(0),
+            begun: AtomicU64::new(0),
+            readers: Arc::new(()),
         })
     }
 
@@ -492,8 +561,12 @@ impl MediaDb {
     /// The file at `new`, which is closed, takes the place of the present
     /// one. On an error the present one is open again.
     pub(crate) fn replace_with(&self, new: &Path) -> Result<()> {
-        let path = self.path.as_ref().ok_or(Error::Unreadable)?;
         let mut file = self.file.write().unwrap_or_else(PoisonError::into_inner);
+        self.replace(&mut file, new)
+    }
+
+    fn replace(&self, file: &mut Database, new: &Path) -> Result<()> {
+        let path = self.path.as_ref().ok_or(Error::Unreadable)?;
         // Closed first: an open file cannot be replaced everywhere.
         *file = empty()?;
         // A virus scanner may hold a file for a moment.
@@ -508,48 +581,189 @@ impl MediaDb {
         Ok(())
     }
 
-    /// Gives the drive back what the file does not use any more, when it
-    /// has grown by half, or a third of the files is gone, since it was
-    /// last cleaned up. Gives whether it was cleaned up; not while locked,
-    /// nor while a search reads it.
-    pub fn tidy(&self) -> Result<bool> {
+    /// Whether something is to leave the file at once.
+    pub fn clean_now(&self) -> bool {
+        self.path.is_some()
+            && !self.old.load(Ordering::Relaxed)
+            && self
+                .reader()
+                .and_then(|rx| rx.get(META, CLEAN_NOW_KEY))
+                .is_ok_and(|mark| mark.is_some())
+    }
+
+    /// Puts a copy that holds only what is in use in the place of the file,
+    /// when that is due: an earlier wrapped key or all records are to leave
+    /// it, files were deleted and the last time is a week ago, it has grown
+    /// by half, or a third of the files is gone. Gives whether it was done;
+    /// not while something reads the file. No key is needed. Changes wait
+    /// meanwhile; it ends once `go_on` says so.
+    pub fn tidy(&self, go_on: &dyn Fn() -> bool) -> Result<bool> {
+        self.tidy_at(now(), go_on)
+    }
+
+    pub(crate) fn tidy_at(&self, now: u64, go_on: &dyn Fn() -> bool) -> Result<bool> {
         let Some(path) = &self.path else {
             return Ok(false);
         };
         let mut writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-        let files = match self.guard().as_ref() {
-            Some(un) => (un.queue.len() / Task::ALL.len()) as u64,
-            None => return Ok(false),
-        };
-        let size = fs::metadata(path)?.len();
-        let before = self.reader()?.get(META, SIZE_KEY)?.unwrap_or_default();
-        let number = |at: usize| before.get(at..).and_then(id_of).unwrap_or(0);
-        let (size_then, files_then) = (number(0), number(8));
-        let limit = size_then.saturating_add(size_then / 2);
-        let grown = size > limit.saturating_add(GROWN);
-        let emptied = files < files_then - files_then / 3;
-        if !grown && !emptied {
+        if self.old.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        // Changes not on the disk yet would keep it from being cleaned up.
-        self.force(&mut writing)?;
-        let mut file = self.file.write().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            match file.compact() {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(redb::CompactionError::TransactionInProgress) => return Ok(false),
-                Err(e) => return Err(Error::Io(other(e))),
+        let known = self
+            .guard()
+            .as_ref()
+            .map(|un| (un.queue.len() / Task::ALL.len()) as u64);
+        let (before, cleaned, deleted) = {
+            let rx = self.reader()?;
+            (
+                rx.get(META, SIZE_KEY)?.unwrap_or_default(),
+                rx.get(META, CLEANED_KEY)?.as_deref().and_then(id_of),
+                rx.get(META, DELETED_KEY)?.is_some(),
+            )
+        };
+        let number = |at: usize| before.get(at..).and_then(id_of).unwrap_or(0);
+        let (size_then, files_then) = (number(0), number(8));
+        let files = known.unwrap_or(files_then);
+        let limit = size_then.saturating_add(size_then / 2);
+        let grown = fs::metadata(path)?.len() > limit.saturating_add(GROWN);
+        let emptied = files < files_then - files_then / 3;
+        // One that was never cleaned up this way may hold anything.
+        let deleted = cleaned.is_none_or(|at| deleted && now.abs_diff(at) >= CLEAN_EVERY);
+        if !self.clean_now() && !deleted && !grown && !emptied {
+            return Ok(false);
+        }
+        let begun = self.make_copy(&mut writing, files, now, go_on)?;
+        self.take_copy(begun, &mut self.guard())
+    }
+
+    /// Copies the file as it is into a new one beside it. Gives which
+    /// changes the copy has ([`Self::take_copy`]).
+    fn make_copy(
+        &self,
+        writing: &mut Instant,
+        files: u64,
+        now: u64,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<u64> {
+        let new = convert::new_path(self.path.as_ref().ok_or(Error::Unreadable)?);
+        convert::remove(&new)?;
+        self.force(writing)?;
+        let begun = self.begun.load(Ordering::SeqCst);
+        let go_on = || go_on() && self.begun.load(Ordering::SeqCst) == begun;
+        let copied = self
+            .copy_rows(&new, &go_on)
+            .and_then(|mut to| shrink(&mut to, &new, files, now));
+        if let Err(e) = copied {
+            let _ = convert::remove(&new);
+            return Err(e);
+        }
+        Ok(begun)
+    }
+
+    /// Every row in use, sealed as it is.
+    fn copy_rows(&self, new: &Path, go_on: &dyn Fn() -> bool) -> Result<Database> {
+        let rx = self.reader()?;
+        let to = Database::builder()
+            .set_cache_size(COPY_MEMORY)
+            .create(new)
+            .map_err(other)?;
+        for def in [META].into_iter().chain(RECORDS) {
+            let from = rx.open_table(def).map_err(other)?;
+            let marks = def.name() == META.name();
+            let mut rows = from.iter().map_err(other)?;
+            let mut done = false;
+            while !done {
+                if !go_on() {
+                    return Err(Error::Stopped);
+                }
+                let tx = to.begin_write().map_err(other)?;
+                {
+                    let mut table = tx.open_table(def).map_err(other)?;
+                    let mut copied = 0;
+                    while !done && copied < COPIED {
+                        let Some(row) = rows.next() else {
+                            done = true;
+                            break;
+                        };
+                        let (key, value) = row.map_err(other)?;
+                        let (key, value) = (key.value(), value.value());
+                        if marks && [CLEAN_NOW_KEY, DELETED_KEY].contains(&key) {
+                            continue;
+                        }
+                        table.insert(key, value).map_err(other)?;
+                        copied += key.len() + value.len();
+                    }
+                    if done && !marks {
+                        let whole = table.len().map_err(other)? == from.len().map_err(other)?;
+                        if !whole {
+                            return Err(Error::Unreadable);
+                        }
+                    }
+                }
+                tx.commit().map_err(other)?;
             }
         }
-        let size = fs::metadata(path)?.len();
-        let tx = file.begin_write().map_err(other)?;
-        put(&tx, META, SIZE_KEY, &[id_key(size), id_key(files)].concat())?;
-        tx.commit().map_err(other)?;
-        Ok(true)
+        Ok(to)
+    }
+
+    /// The copy takes the place of the file, once nothing reads that; the
+    /// file stays when it was changed since. `un` is held: whoever changes
+    /// something holds it, or `writing`.
+    fn take_copy(&self, begun: u64, un: &mut Option<Unlocked>) -> Result<bool> {
+        let new = convert::new_path(self.path.as_ref().ok_or(Error::Unreadable)?);
+        // Nothing begins to read from here on.
+        let mut file = self.file.write().unwrap_or_else(PoisonError::into_inner);
+        let read = || match Arc::strong_count(&self.readers) {
+            1 => Ok(()),
+            _ => Err(()),
+        };
+        let taken = if self.begun.load(Ordering::SeqCst) != begun {
+            Err(Error::Stopped)
+        } else if patiently(read).is_err() {
+            Ok(false)
+        } else {
+            self.replace(&mut file, &new)
+                .and_then(|()| self.note_size(&file))
+                .map(|()| true)
+        };
+        if !matches!(taken, Ok(true)) {
+            let _ = convert::remove(&new);
+            // Not even the present file could be opened again.
+            let there = file
+                .begin_read()
+                .is_ok_and(|rx| rx.get(META, FORMAT_KEY).is_ok());
+            if !there {
+                *un = None;
+            }
+        }
+        taken
+    }
+
+    /// Writes down how large the file is in use: it takes room for what
+    /// comes with the first change, which is not growing.
+    fn note_size(&self, file: &Database) -> Result<()> {
+        let path = self.path.as_ref().ok_or(Error::Unreadable)?;
+        for _ in 0..2 {
+            let size = fs::metadata(path)?.len();
+            let tx = file.begin_write().map_err(other)?;
+            let mut about = tx.get(META, SIZE_KEY)?.unwrap_or_default();
+            about.splice(..about.len().min(8), id_key(size));
+            put(&tx, META, SIZE_KEY, &about)?;
+            tx.commit().map_err(other)?;
+        }
+        Ok(())
+    }
+
+    /// For a file no one else has open yet.
+    pub(crate) fn shrink(&self) -> Result<()> {
+        let path = self.path.as_ref().ok_or(Error::Unreadable)?;
+        let files = self.guard().as_ref().map_or(0, |un| un.queue.len()) / Task::ALL.len();
+        let mut file = self.file.write().unwrap_or_else(PoisonError::into_inner);
+        shrink(&mut file, path, files as u64, now())
     }
 
     fn write_tx(&self) -> io::Result<WriteTransaction> {
+        self.begun.fetch_add(1, Ordering::SeqCst);
         let file = self.file.read().unwrap_or_else(PoisonError::into_inner);
         file.begin_write().map_err(other)
     }
@@ -596,9 +810,12 @@ impl MediaDb {
         }
     }
 
-    pub(crate) fn reader(&self) -> io::Result<ReadTransaction> {
+    pub(crate) fn reader(&self) -> io::Result<Reader> {
         let file = self.file.read().unwrap_or_else(PoisonError::into_inner);
-        file.begin_read().map_err(other)
+        Ok(Reader {
+            tx: file.begin_read().map_err(other)?,
+            _counted: self.readers.clone(),
+        })
     }
 
     /// A change that is whole or not there after a crash.
@@ -722,11 +939,16 @@ impl MediaDb {
         Ok(crypt::password_key(password, &head)?)
     }
 
-    /// Wraps the key with another secret. No record is written again.
+    /// Wraps the key with another secret. No record is sealed again. The
+    /// earlier wrapped key leaves the file with the next [`Self::tidy`].
     pub fn rewrap(&self, secret: &Secret, cost: Cost) -> Result<()> {
         let guard = self.guard();
         let un = guard.as_ref().ok_or(Error::Locked)?;
-        self.set_head(Some(&crypt::wrap(secret, un.keys.data(), cost)?))?;
+        let head = postcard::to_stdvec(&crypt::wrap(secret, un.keys.data(), cost)?);
+        let tx = self.write_tx()?;
+        put(&tx, META, HEAD_KEY, &head.map_err(other)?)?;
+        put(&tx, META, CLEAN_NOW_KEY, &[])?;
+        tx.commit().map_err(other)?;
         Ok(())
     }
 
@@ -844,13 +1066,16 @@ impl MediaDb {
         }
         words::all_wait(&tx)?;
         tx.commit().map_err(other)?;
-        words::Index::load(&self.reader()?, keys)?.ok_or(Error::Unreadable)
+        let rx = self.reader()?;
+        words::Index::load(&rx, keys)?.ok_or(Error::Unreadable)
     }
 
     fn clear(&self, head: bool) -> Result<()> {
         // A conversion going on ends first.
         *self.waits.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        let (_writing, mut guard) = self.writer()?;
+        // So does a copy being made.
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        let (mut writing, mut guard) = self.writer()?;
         if self.old.load(Ordering::Relaxed) {
             let kept = if head { None } else { self.head()? };
             return self.start_anew(kept.as_ref());
@@ -864,6 +1089,7 @@ impl MediaDb {
         if head {
             del(&tx, META, HEAD_KEY)?;
         }
+        put(&tx, META, CLEAN_NOW_KEY, &[])?;
         tx.commit().map_err(other)?;
         match guard.as_mut() {
             Some(_) if head => *guard = None,
@@ -875,6 +1101,13 @@ impl MediaDb {
                 un.words = words::Index::default();
             }
             None => {}
+        }
+        if self.path.is_some() {
+            // Everything is deleted either way: what fails here is done by
+            // the next clean-up.
+            let _ = self
+                .make_copy(&mut writing, 0, now(), &|| true)
+                .and_then(|begun| self.take_copy(begun, &mut guard));
         }
         Ok(())
     }

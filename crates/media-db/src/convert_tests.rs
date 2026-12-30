@@ -8,7 +8,7 @@ use serde::Serialize;
 use super::*;
 use crate::crypt::{self, Secret};
 use crate::records::{Image, Line, VectorKind, Work, WorkState};
-use crate::store::{FILE, FORMAT, Started, Tab};
+use crate::store::{CLEAN_NOW_KEY, CLEANED_KEY, FILE, FORMAT, Started, TEXT, Tab, del, now};
 use crate::testing::{QUICK, image, secret, tags, vector};
 
 const NAMES: Def = redb::TableDefinition::new("names");
@@ -381,12 +381,13 @@ fn a_file_that_grew_is_cleaned_up_and_keeps_everything() {
     {
         // Not while it is read.
         let _reading = db.texts().unwrap();
-        assert!(!db.tidy().unwrap());
+        assert!(!db.tidy(&|| true).unwrap());
     }
-    assert!(db.tidy().unwrap(), "{before}");
+    assert!(db.tidy(&|| true).unwrap(), "{before}");
     let after = fs::metadata(&path).unwrap().len();
     assert!(after * 2 < before, "{before} {after}");
-    assert!(!db.tidy().unwrap());
+    // Whether there is room is not asked while nothing is due.
+    assert!(!db.tidy(&|| unreachable!()).unwrap());
     for id in 1..=1500 {
         assert_eq!(db.text(id).unwrap().unwrap().text, words(id));
     }
@@ -400,11 +401,233 @@ fn a_file_that_grew_is_cleaned_up_and_keeps_everything() {
                 db.delete_image(id).unwrap();
             }
         }
-        assert!(db.tidy().unwrap());
-        assert!(!db.tidy().unwrap());
+        // Emptied, it was cleaned up already.
+        assert_eq!(db.tidy(&|| true).unwrap(), left > 0);
+        assert!(!db.tidy(&|| true).unwrap());
         assert!(fs::metadata(&path).unwrap().len() < before, "{left}");
         assert_eq!(db.counts().unwrap().images, left);
     }
+}
+
+const DAY: u64 = 24 * 60 * 60;
+
+/// Whether the file on the drive holds these bytes.
+fn on_the_drive(folder: &Folder, bytes: &[u8]) -> bool {
+    let file = fs::read(folder.0.join(FILE)).unwrap();
+    file.windows(bytes.len()).any(|part| part == bytes)
+}
+
+/// The wrapped key as the file holds it.
+fn wrapped(db: &MediaDb) -> Vec<u8> {
+    db.raw(META, HEAD_KEY).unwrap()
+}
+
+/// The text block the first files share, as the file holds it.
+fn block(db: &MediaDb) -> Vec<u8> {
+    let at = crate::blocks::At::shared(1);
+    db.raw(TEXT.def, &[&at.key()[..], &[0, 0]].concat())
+        .unwrap()
+}
+
+/// A store of three files with their texts, and their numbers. The file has
+/// free room before them, so that what they leave is not written over by
+/// the next change.
+fn three(folder: &Folder) -> (MediaDb, Vec<u64>) {
+    let (db, _) = MediaDb::open(&folder.0).unwrap();
+    db.init(&secret(), QUICK).unwrap();
+    // Its size is known from here on.
+    db.tidy(&|| true).unwrap();
+    let filler = |change: &dyn Fn(&redb::WriteTransaction, &[u8])| {
+        let tx = db.unforced_tx().unwrap();
+        for n in 0..150u8 {
+            change(&tx, &[n; 40]);
+        }
+        tx.commit().unwrap();
+        db.flush().unwrap();
+    };
+    filler(&|tx, key| put(tx, CATS.def, key, &[7; 2000]).unwrap());
+    db.rewrap(&secret(), QUICK).unwrap();
+    let ids: Vec<u64> = (1..=3)
+        .map(|n| crate::testing::add(&db, &format!("/photos/{n}.png")))
+        .collect();
+    for id in &ids {
+        db.put_text(*id, &crate::testing::text("m", &format!("text {id}")))
+            .unwrap();
+    }
+    db.flush().unwrap();
+    filler(&|tx, key| del(tx, CATS.def, key).unwrap());
+    // The secret was set twice, which is no reason to clean up here.
+    let tx = db.unforced_tx().unwrap();
+    del(&tx, META, CLEAN_NOW_KEY).unwrap();
+    tx.commit().unwrap();
+    db.flush().unwrap();
+    (db, ids)
+}
+
+fn holds_texts(db: &MediaDb, ids: &[u64]) {
+    assert_eq!(db.counts().unwrap().images, ids.len() as u64);
+    for id in ids {
+        assert_eq!(db.text(*id).unwrap().unwrap().text, format!("text {id}"));
+    }
+}
+
+#[test]
+fn an_earlier_password_leaves_the_file_at_once() {
+    let folder = Folder::new("clean-password");
+    let (db, ids) = three(&folder);
+    let mut earlier = vec![wrapped(&db)];
+    // The next changes write over some of them, not all.
+    for n in 0..20 {
+        db.rewrap(&Secret::password(&format!("{n}")), QUICK)
+            .unwrap();
+        earlier.push(wrapped(&db));
+    }
+    let left = || earlier.iter().any(|key| on_the_drive(&folder, key));
+    db.rewrap(&Secret::password("new"), QUICK).unwrap();
+    let next = wrapped(&db);
+    drop(db);
+    assert!(left());
+    // The computer stopped before it was cleaned up; it is locked now.
+    let (db, _) = MediaDb::open(&folder.0).unwrap();
+    assert!(db.locked() && db.clean_now());
+    assert!(db.tidy(&|| true).unwrap());
+    assert!(!db.clean_now() && !db.tidy(&|| true).unwrap());
+    drop(db);
+    assert!(!left());
+    assert!(on_the_drive(&folder, &next));
+    let (db, _) = MediaDb::open(&folder.0).unwrap();
+    assert!(!db.unlock(&secret()).unwrap());
+    assert!(db.unlock(&Secret::password("new")).unwrap());
+    holds_texts(&db, &ids);
+    // It takes records as before.
+    let more = crate::testing::add(&db, "/photos/more.png");
+    drop(db);
+    let (db, _) = MediaDb::open(&folder.0).unwrap();
+    assert!(db.unlock(&Secret::password("new")).unwrap());
+    assert_eq!(db.id_of("/photos/more.png").unwrap(), Some(more));
+}
+
+#[test]
+fn a_deleted_text_leaves_the_file_within_a_week() {
+    let folder = Folder::new("clean-deleted");
+    let (db, ids) = three(&folder);
+    // More files, so that the few deleted are no reason by themselves.
+    for n in 10..30 {
+        crate::testing::add(&db, &format!("/photos/{n}.png"));
+    }
+    // A long text fills many pages, of which the next changes write over
+    // a few.
+    let long: String = (1..8000u32)
+        .map(|n| format!("{:x} ", n.wrapping_mul(2_654_435_761)))
+        .collect();
+    db.put_text(ids[0], &crate::testing::text("m", &long))
+        .unwrap();
+    let at = crate::blocks::At::alone(ids[0]);
+    let pieces: Vec<Vec<u8>> = (0..20u8)
+        .map(|n| [&at.key()[..], &[0, n]].concat())
+        .map(|key| db.raw(crate::store::SEARCH.def, &key).unwrap())
+        .collect();
+    let left = || pieces.iter().any(|piece| on_the_drive(&folder, piece));
+    db.delete_image(ids[0]).unwrap();
+    assert!(!db.clean_now());
+    assert!(!db.tidy_at(now() + 6 * DAY, &|| true).unwrap());
+    // What is to leave is known after a restart too.
+    drop(db);
+    assert!(left());
+    let (db, _) = MediaDb::open(&folder.0).unwrap();
+    let then = now() + 8 * DAY;
+    assert!(db.tidy_at(then, &|| true).unwrap());
+    drop(db);
+    assert!(!left());
+    let (db, _) = MediaDb::open(&folder.0).unwrap();
+    assert!(db.unlock(&secret()).unwrap());
+    // Nothing was deleted since.
+    assert!(!db.tidy_at(then + 8 * DAY, &|| true).unwrap());
+    assert_eq!(db.counts().unwrap().images, 22);
+    assert_eq!(
+        db.text(ids[1]).unwrap().unwrap().text,
+        format!("text {}", ids[1])
+    );
+}
+
+#[test]
+fn deleting_everything_empties_the_file_at_once() {
+    for reset in [false, true] {
+        let folder = Folder::new("clean-all");
+        let (db, _) = three(&folder);
+        let (records, key) = (block(&db), wrapped(&db));
+        if reset {
+            db.lock();
+            db.reset().unwrap();
+        } else {
+            db.delete_all().unwrap();
+        }
+        assert!(!db.clean_now(), "{reset}");
+        assert!(!db.holds_records().unwrap());
+        drop(db);
+        assert!(!on_the_drive(&folder, &records), "{reset}");
+        assert_eq!(on_the_drive(&folder, &key), !reset);
+        let (db, _) = MediaDb::open(&folder.0).unwrap();
+        if reset {
+            db.init(&secret(), QUICK).unwrap();
+        } else {
+            assert!(db.unlock(&secret()).unwrap());
+        }
+        crate::testing::add(&db, "/photos/1.png");
+        assert_eq!(db.counts().unwrap().images, 1);
+    }
+}
+
+#[test]
+fn a_clean_up_that_ends_early_leaves_the_file_whole() {
+    let folder = Folder::new("clean-stop");
+    let (db, ids) = three(&folder);
+    let new = new_path(&folder.0.join(FILE));
+    db.rewrap(&Secret::password("new"), QUICK).unwrap();
+    let whole = || {
+        assert!(!new.is_file() && db.clean_now());
+        holds_texts(&db, &ids);
+    };
+    // The service stops.
+    assert!(matches!(db.tidy(&|| false), Err(Error::Stopped)));
+    whole();
+    // The password is changed once more meanwhile.
+    let changed = Cell::new(false);
+    let end = db.tidy(&|| {
+        if !changed.replace(true) {
+            db.rewrap(&Secret::password("newer"), QUICK).unwrap();
+        }
+        true
+    });
+    assert!(matches!(end, Err(Error::Stopped)));
+    whole();
+    assert!(db.check(&Secret::password("newer")).unwrap());
+    // The new file cannot be made.
+    fs::create_dir(&new).unwrap();
+    assert!(db.tidy(&|| true).is_err());
+    whole();
+    fs::remove_dir(&new).unwrap();
+    // Something reads the file all the time.
+    let reading = db.texts().unwrap();
+    assert!(!db.tidy(&|| true).unwrap());
+    drop(reading);
+    whole();
+    assert!(db.tidy(&|| true).unwrap() && !db.clean_now());
+    assert!(db.check(&Secret::password("newer")).unwrap());
+    holds_texts(&db, &ids);
+}
+
+#[test]
+fn a_file_that_was_never_cleaned_this_way_is_cleaned_once() {
+    let folder = Folder::new("clean-first");
+    let (db, ids) = three(&folder);
+    assert!(!db.tidy(&|| true).unwrap());
+    let tx = db.unforced_tx().unwrap();
+    del(&tx, META, CLEANED_KEY).unwrap();
+    tx.commit().unwrap();
+    assert!(db.tidy(&|| true).unwrap());
+    assert!(!db.tidy(&|| true).unwrap());
+    holds_texts(&db, &ids);
 }
 
 /// Run with `--release -- --ignored --nocapture`.

@@ -24,7 +24,7 @@ use crate::crypt::Keys;
 use crate::ids::{Ids, MAX_GROUP, bit};
 use crate::search::{Hit, TextOf, bare};
 use crate::store::{
-    Def, Got, MediaDb, Reads, SEARCH, Tab, del, id_key, id_of, other, put, read, tab, write,
+    Def, Got, MediaDb, Reader, Reads, SEARCH, Tab, del, id_key, id_of, other, put, read, tab, write,
 };
 use crate::{Error, Result};
 
@@ -443,7 +443,7 @@ pub(crate) fn all_wait(tx: &WriteTransaction) -> io::Result<()> {
 
 /// The index as it was at one moment, for a search.
 struct View {
-    rx: ReadTransaction,
+    rx: Reader,
     keys: Arc<Keys>,
     parts: Vec<Part>,
     waits: Vec<(u64, u64)>,
