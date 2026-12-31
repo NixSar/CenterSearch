@@ -19,7 +19,7 @@ again.
   in grey. Tab, or → at the end of the text, takes it.
 - With no result selected, Up steps back through older searches and Down
   returns to what you had typed. After Enter or any typing, Down goes to
-  the results. Up on the first result returns to the search box.
+  the results. Up stops at the first result.
 
 ## The history pane
 

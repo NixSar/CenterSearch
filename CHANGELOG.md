@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The Up key stops at the first result. It no longer goes on into the search box
+  and the search history.
 - Windows: paired computers also see each other on networks that Windows calls
   public. If Settings > Network shows "Allow in Windows Firewall", click it once,
   even if you did before. An installation with administrator rights does it by

@@ -1083,11 +1083,6 @@ impl Window {
             match outcome {
                 Outcome::Results => {}
                 Outcome::Nothing => return,
-                Outcome::Leave => {
-                    self.selection.clear();
-                    self.follow.forget();
-                    return;
-                }
                 Outcome::Put(text) | Outcome::Run(text) => {
                     self.put_search(&text);
                     return;

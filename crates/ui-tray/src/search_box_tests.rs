@@ -347,23 +347,31 @@ fn up_and_down_step_through_the_history_until_a_result_is_selected() {
     assert_eq!(press(&mut b, Press::Enter, "b", None), Outcome::Results);
     assert_eq!(press(&mut b, Press::Down, "b", None), Outcome::Results);
     assert_eq!(press(&mut b, Press::Up, "b", Some(3)), Outcome::Results);
-    assert_eq!(press(&mut b, Press::Up, "b", Some(0)), Outcome::Leave);
 }
 
 #[test]
-fn up_held_down_stops_in_the_search_box() {
+fn up_on_the_first_result_stays_with_the_results() {
+    let h = history(&["b", "a"]);
+    let mut b = SearchBox::default();
+    for key in [Press::Up, Press::Up, Press::HeldUp, Press::HeldUp] {
+        assert_eq!(b.press(key, "x", Some(0), 0, &h), Outcome::Results);
+    }
+}
+
+#[test]
+fn up_held_down_does_not_begin_the_history() {
     let h = history(&["b", "a"]);
     let mut b = SearchBox::default();
     let put = |t: &str| Outcome::Put(t.into());
     let press = |b: &mut SearchBox, k, t: &str, row| b.press(k, t, row, 0, &h);
     assert_eq!(press(&mut b, Press::HeldUp, "x", Some(1)), Outcome::Results);
-    assert_eq!(press(&mut b, Press::HeldUp, "x", Some(0)), Outcome::Leave);
+    // The results are gone while the key is down.
     assert_eq!(press(&mut b, Press::HeldUp, "x", None), Outcome::Nothing);
     // Pressed anew it steps through the history, also held down.
     assert_eq!(press(&mut b, Press::Up, "x", None), put("b"));
     assert_eq!(press(&mut b, Press::HeldUp, "b", None), put("a"));
-    // A result picked meanwhile ends that: held down it stops in the box again.
-    assert_eq!(press(&mut b, Press::HeldUp, "a", Some(0)), Outcome::Leave);
+    // A result picked meanwhile ends that.
+    assert_eq!(press(&mut b, Press::HeldUp, "a", Some(0)), Outcome::Results);
     assert_eq!(press(&mut b, Press::HeldUp, "a", None), Outcome::Nothing);
     // In the list under the empty box it goes up to the box.
     let mut b = SearchBox::default();

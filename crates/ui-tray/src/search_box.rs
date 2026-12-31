@@ -27,8 +27,6 @@ pub enum Press {
 pub enum Outcome {
     /// The key is the results'.
     Results,
-    /// From the first result back to the search box: none is selected.
-    Leave,
     /// This text goes into the box while stepping through the history.
     Put(String),
     /// This search was picked from the list.
@@ -121,8 +119,8 @@ impl SearchBox {
             self.recall = None;
         }
         match key {
-            // On its way up from the results it stops in the box; the
-            // history begins only when Up is pressed anew.
+            // The results may go while the key is down: the history begins
+            // only when Up is pressed anew.
             Press::HeldUp if row.is_none() && self.recall.is_none() => {
                 self.picked = picked.and_then(|i| i.checked_sub(1));
                 Outcome::Nothing
@@ -157,7 +155,6 @@ impl SearchBox {
                 },
             },
             Press::Up | Press::HeldUp => match (row, picked) {
-                (Some(0), _) => Outcome::Leave,
                 (Some(_), _) => Outcome::Results,
                 (None, Some(i)) => {
                     self.picked = i.checked_sub(1);

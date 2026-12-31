@@ -14,9 +14,8 @@ Actions run with your own rights, never with the service's.
 - Right-click on a row that is not selected selects it alone, then opens
   the menu. Right-click on a selected row opens the menu for the whole
   selection.
-- The arrow keys move a single selection. Enter opens the selected row. Up
-  on the first row returns to the search box, where it steps back through
-  the [search history](history.md).
+- The arrow keys move a single selection and stop at the first and the last
+  row. Enter opens the selected row.
 - A new search or another sort order drops the selection.
 
 An action takes at most 100,000 rows. Past that the menu says "Select at
