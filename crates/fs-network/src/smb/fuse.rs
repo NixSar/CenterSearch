@@ -2,6 +2,7 @@
 //! and the answers' forms.
 
 use super::change::Space;
+use super::nodes::{Nodes, inside};
 use super::share::{EPOCH, FOLDER, Found, PIECE};
 use super::wire::{Bytes, Out};
 
@@ -93,14 +94,24 @@ pub struct Question {
     pub ask: Ask,
 }
 
+/// The names files may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Names {
+    /// Those a Windows share can have.
+    Windows,
+    /// Every name of this system.
+    Any,
+}
+
 /// The names a question ends with, each with a 0 after it. `None` for one a
 /// share cannot have: `\` and `:` would lead elsewhere there.
-fn names<const N: usize>(bytes: &[u8]) -> Option<[String; N]> {
+fn names<const N: usize>(bytes: &[u8], allowed: Names) -> Option<[String; N]> {
     let mut parts = bytes.split(|b| *b == 0);
     let mut out = [const { String::new() }; N];
     for name in &mut out {
         let text = std::str::from_utf8(parts.next()?).ok()?;
-        let odd = |c: char| r#"\/:*?"<>|"#.contains(c) || c.is_control();
+        let odd =
+            |c: char| allowed == Names::Windows && (r#"\/:*?"<>|"#.contains(c) || c.is_control());
         if text.is_empty() || text.contains(odd) {
             return None;
         }
@@ -162,14 +173,19 @@ pub fn begin(major: u32, minor: u32, ahead: u32, flags: u32) -> Option<Vec<u8>> 
 pub struct Owner {
     pub user: u32,
     pub group: u32,
+    /// Shown as files others may read too. Only this user gets into the
+    /// folder all the same.
+    pub all_read: bool,
 }
 
 fn attributes(out: Out, node: u64, f: &Found, owner: Owner) -> Out {
     let folder = f.attributes & FOLDER != 0;
-    let mode = match (f.link, folder) {
-        (true, _) => libc::S_IFLNK | 0o777,
-        (_, true) => libc::S_IFDIR | 0o700,
-        _ => libc::S_IFREG | 0o600,
+    let mode = match (f.link, folder, owner.all_read) {
+        (true, ..) => libc::S_IFLNK | 0o777,
+        (_, true, false) => libc::S_IFDIR | 0o700,
+        (_, true, true) => libc::S_IFDIR | 0o755,
+        (_, false, false) => libc::S_IFREG | 0o600,
+        (_, false, true) => libc::S_IFREG | 0o644,
     };
     let times = [f.accessed, f.written, f.changed].map(|t| t.saturating_sub(EPOCH));
     let size = if folder || f.link { 0 } else { f.size };
@@ -238,11 +254,43 @@ pub fn line(f: &Found, next: u64) -> Vec<u8> {
     out
 }
 
+/// Lines `from` on of the listing of the folder at `path`, as many as `room`
+/// holds. `full`: with everything about each file, which then has its number
+/// given out.
+pub fn lines(
+    nodes: &mut Nodes,
+    owner: Owner,
+    path: &str,
+    all: &[Found],
+    from: u64,
+    room: u32,
+    full: bool,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (n, found) in all.iter().enumerate().skip(from as usize) {
+        let line = line(found, n as u64 + 1);
+        let head = if full { ENTRY } else { 0 };
+        if out.len() + head + line.len() > room as usize {
+            break;
+        }
+        if full {
+            let folder = found.attributes & FOLDER != 0 && !found.link;
+            let node = nodes.give(&inside(path, &found.name), folder);
+            out.extend(entry(node, found, owner));
+        }
+        out.extend(line);
+    }
+    out
+}
+
 /// The question in `m`; `None` when it is damaged.
-pub fn question(m: &[u8]) -> Option<Question> {
+pub fn question(m: &[u8], allowed: Names) -> Option<Question> {
     let (kind, unique, node) = (m.u32(4)?, m.u64(8)?, m.u64(16)?);
     let m = m.get(40..)?;
-    let named = |from: usize| m.get(from..).and_then(names::<1>).map(|[name]| name);
+    let named = |from: usize| {
+        let [name] = names::<1>(m.get(from..)?, allowed)?;
+        Some(name)
+    };
     let either = |ask: Option<Ask>| ask.unwrap_or(Ask::OddName);
     let ask = match kind {
         1 => either(named(0).map(Ask::Look)),
@@ -261,7 +309,7 @@ pub fn question(m: &[u8]) -> Option<Question> {
             let replace = flags & 1 == 0;
             // Two names changed for each other: no server does it.
             let known = flags & !1 == 0;
-            let two = names::<2>(m.get(at..)?);
+            let two = names::<2>(m.get(at..)?, allowed);
             let rename = |[name, new]: [String; 2]| Ask::Rename {
                 name,
                 to,

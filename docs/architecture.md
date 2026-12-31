@@ -600,7 +600,9 @@ Network; turned off, no port is open and nothing is announced.
 - Connections: a TCP port, the first free one of the 100 from 47470 on, kept in
   the settings until it is taken at a start; connections are taken only from local network addresses, at
   most 64 at a time and at most 4 from one address that have not yet proven
-  a paired key, which the first request that can be decrypted does. Each
+  a paired key, which the first request that can be decrypted does. Those not
+  proven have places of their own. A paired
+  machine may use every free one but one kept for each other paired machine. Each
   opens with a Noise IK handshake
   (`Noise_IK_25519_ChaChaPoly_BLAKE2s`) that must finish within 5 seconds;
   a key that is not paired gets no answer. Everything after it is
@@ -614,20 +616,27 @@ Network; turned off, no port is open and nothing is announced.
   are one table below the local results (`peer_table.rs`, `peer_view.rs`).
 - Pairing stops at `peers_max` machines (10, at most 32): the machine that is
   full says so to the other, after the code was right.
-- Files: `PeerRequest::File` opens a file, asks for its pieces and closes it.
-  `files` in `peers.toml` says whether a machine may; it is off when missing
-  and is read for every request. The machine that has the file opens it as for
-  a preview, keeps one open for each machine, checks its size and date for
-  every piece and closes it after 60 seconds of silence
-  (`crates/service/src/copies.rs`, `crates/net-peer/src/sending.rs`). Pieces
-  are at most 1 MB, the last one with the SHA-256 of the file, over a
-  connection that serves nothing else.
-- The window writes the copy (`crates/ui-tray/src/copying.rs`), with the user's
-  own rights: a temporary file, on the list `copies.toml` before it is made,
-  which gets its name after size and checksum were right and never replaces
-  another. What the list still holds is deleted when a window starts. Opened
-  files are copied into `opened` in the index folder, which the service
-  empties at its start.
+- Files: `PeerRequest::File` opens a file, asks for its pieces and closes it, or
+  lists a folder, up to 1,000 names at a time. `files` in `peers.toml` says
+  whether a machine may; it is off when missing and is read for every request.
+  Given is a file of the index, and everything in a folder of the index. The
+  machine that has the file opens it as for a preview, keeps up to 4 open for
+  each machine and lets further ones wait, checks size and date for every piece
+  and closes a file after 60 seconds of silence
+  (`crates/service/src/copies.rs`, `crates/net-peer/src/sending.rs`,
+  `listing.rs`). Pieces are at most 1 MB, the last one with the SHA-256 of the
+  file. A refusal is a code; the window has the text.
+- "Copy to folder…" and "Open": the window writes the copy
+  (`crates/ui-tray/src/copying.rs`), with the user's own rights: a temporary
+  file, on the list `copies.toml` before it is made, which gets its name after
+  size and checksum were right and never replaces another. What the list still
+  holds is deleted when a window starts. Opened files are copied into `opened`
+  in the index folder, which the service empties at its start.
+- Paste and drop (`crates/ui-tray/src/peer_files`): the file manager writes the
+  copy. On Windows it reads each file from the window as a stream. On Linux it
+  copies from a read-only FUSE folder of the window's program
+  (`crates/fs-network/src/shown.rs`), taken away when that program ends. A file
+  is asked for when it is read, not before.
 - Messages have their own size caps: 64 KB for a request, 8 MB for an
   answer.
 - Windows: the access program adds two firewall rules for the user's service on

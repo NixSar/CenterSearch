@@ -15,7 +15,8 @@ use super::{NETWORK, between, line};
 use crate::Window;
 
 const SHARE: &str = "Share search with paired computers";
-const ROWS: &str = "Results from each computer";
+const MOST: &str = "Maximum paired computers";
+const ROWS: &str = "Maximum results per computer";
 const THIS: &str = "This computer";
 /// The widest a computer's name is shown.
 const NAME: f32 = 300.0;
@@ -104,7 +105,7 @@ impl Window {
             });
             r.dragged() || r.has_focus()
         };
-        let mut edited = number(self, ui, "Paired computers, at most", &mut most, PEERS_MOST);
+        let mut edited = number(self, ui, MOST, &mut most, PEERS_MOST);
         edited |= number(self, ui, ROWS, &mut rows, PEER_ROWS);
         if edited {
             self.limit_edits = Some((most, rows));
@@ -202,10 +203,7 @@ impl Window {
             LastPairing::Full { machine } => {
                 say::error(
                     ui,
-                    &format!(
-                        "{machine} was not paired: the limit of paired computers is reached. \
-                         Raise the limit or unpair a computer."
-                    ),
+                    &format!("{machine} was not paired: pairing limit reached."),
                 );
             }
         }
@@ -231,7 +229,7 @@ impl Window {
             });
             row.cell(ui, |ui| {
                 let mut files = m.files;
-                let label = "Allow copying files";
+                let label = "Allow opening and copying files";
                 if self.tick(ui, NETWORK, &mut files, label).changed() {
                     self.asks_at(&m.name);
                     self.model.set_machine_files(&m.name, files);

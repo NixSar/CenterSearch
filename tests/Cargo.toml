@@ -32,6 +32,10 @@ name = "fs_network"
 path = "fs_network.rs"
 
 [[test]]
+name = "shown_files"
+path = "shown_files.rs"
+
+[[test]]
 name = "query_engine"
 path = "query_engine.rs"
 

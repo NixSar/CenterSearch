@@ -371,7 +371,7 @@ pub(crate) fn plugin_results(
 /// anything.
 pub(crate) fn peer_results(query: proto::RequestId, mut a: net_peer::Answered) -> Results {
     if a.files {
-        for r in a.rows.iter_mut().filter(|r| !r.is_dir && !r.cut) {
+        for r in a.rows.iter_mut().filter(|r| !r.cut) {
             r.open = RowOpen::Copy;
         }
     }

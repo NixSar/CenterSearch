@@ -76,7 +76,7 @@ fn path_list(paths: &[PathBuf]) -> Vec<u16> {
 }
 
 /// Memory for the clipboard holding `bytes`.
-fn global(bytes: &[u8]) -> io::Result<*mut c_void> {
+pub(crate) fn global(bytes: &[u8]) -> io::Result<*mut c_void> {
     // SAFETY: the block is as large as asked; it is written only while
     // locked and then handed over (or freed by the caller on failure).
     unsafe {

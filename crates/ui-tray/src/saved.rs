@@ -54,8 +54,8 @@ pub struct SavedSearch {
     #[serde(default)]
     pub sort: Option<Sort>,
     /// The column widths last used with it, while `keep_columns`.
-    #[serde(default)]
-    pub columns: Option<[f32; 4]>,
+    #[serde(default, deserialize_with = "columns::saved")]
+    pub columns: Option<columns::Widths>,
     /// Shortcuts it uses that were removed: shown as broken until a saved
     /// search of that name exists again.
     #[serde(default)]
@@ -483,7 +483,7 @@ impl Saved {
 
     /// The column widths to show for `text`, if its first saved search keeps
     /// them.
-    pub fn columns_for(&self, text: &str) -> Option<[f32; 4]> {
+    pub fn columns_for(&self, text: &str) -> Option<columns::Widths> {
         let s = &self.searches[self.view_owner(text)?];
         s.keep_columns.then_some(s.columns).flatten()
     }
@@ -504,7 +504,7 @@ impl Saved {
     }
 
     /// As [`Saved::remember_sort`], for the column widths.
-    pub fn remember_columns(&mut self, text: &str, widths: [f32; 4]) -> bool {
+    pub fn remember_columns(&mut self, text: &str, widths: columns::Widths) -> bool {
         let Some(i) = self.view_owner(text) else {
             return false;
         };
@@ -874,7 +874,7 @@ mod tests {
         assert_eq!(s.searches[m].sort, Some(other));
         assert_eq!(s.searches[v].sort.unwrap().key, SortKey::Name);
         // Columns alike.
-        let w = [0.4, 0.3, 0.1, 0.2];
+        let w = [0.3, 0.1, 0.2, 0.1, 0.2, 0.1];
         assert!(s.remember_columns("music:", w));
         assert_eq!(s.columns_for("music: x"), Some(w));
         assert_eq!(s.columns_for("nothing"), None);
@@ -908,13 +908,28 @@ mod tests {
                 descending: true,
             },
         );
-        s.remember_columns("music:", [0.4, 0.3, 0.1, 0.2]);
+        s.remember_columns("music:", [0.3, 0.1, 0.2, 0.1, 0.2, 0.1]);
         s.add("music: video2:", Some("mv")).unwrap();
         s.remove(s.find("video2").unwrap());
         save(&p, &s).unwrap();
         let l = load(&p);
         assert!(l.problem.is_none());
         assert_eq!(l.value, s);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn widths_kept_for_fewer_columns_are_dropped_and_the_search_stays() {
+        let p = folder("saved-widths").join(FILE_NAME);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let text = "[[search]]\ntext = \"x\"\nshortcut = \"a\"\nkeep_columns = true\n\
+                    columns = [0.4, 0.3, 0.1, 0.2]\n";
+        std::fs::write(&p, text).unwrap();
+        let l = load(&p);
+        assert_eq!(l.problem, None);
+        assert_eq!(l.value.searches[0].text, "x");
+        assert!(l.value.searches[0].keep_columns);
+        assert_eq!(l.value.columns_for("a:"), None);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
@@ -929,7 +944,8 @@ mod tests {
             "[[search]]\ntext = \"x\"\nshortcut = \"a b\"\n",
             "[[search]]\ntext = \"x\"\nshortcut = \"a\"\n[[search]]\ntext = \"y\"\nshortcut = \"A\"\n",
             "[[search]]\ntext = \"a:\"\nshortcut = \"a\"\n",
-            "[[search]]\ntext = \"x\"\ncolumns = [0.9, 0.9, 0.9, 0.9]\n",
+            "[[search]]\ntext = \"x\"\ncolumns = [0.9, 0.9, 0.9, 0.9, 0.9, 0.9]\n",
+            "[[search]]\ntext = \"x\"\ncolumns = \"x\"\n",
             "unknown = 1\n",
         ] {
             std::fs::write(&p, text).unwrap();

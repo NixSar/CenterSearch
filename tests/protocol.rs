@@ -1111,6 +1111,45 @@ fn version_35_limits_of_paired_machines_keep_their_ranges() {
 }
 
 #[test]
+fn version_36_folders_of_a_machine_are_listed_in_checked_parts() {
+    const { assert!(PROTOCOL_VERSION >= 36) };
+    let list = |path: &str, after: &str| PeerRequest::File {
+        id: 1,
+        copy: 2,
+        ask: FileAsk::List {
+            path: path.into(),
+            after: after.into(),
+        },
+    };
+    round_trip(&list("/a", ""));
+    round_trip(&list("/a", "b.txt"));
+    assert!(refused(&list("", "")));
+    assert!(refused(&list("/a", &"x".repeat(MAX_NAME + 1))));
+
+    let entry = |name: &str| FileEntry {
+        name: name.into(),
+        folder: false,
+        size: 3,
+        modified: Timestamp(-4),
+        created: Some(Timestamp(5)),
+    };
+    let listed = |entries| PeerReply::File {
+        id: 1,
+        reply: FileReply::Listed {
+            entries,
+            more: true,
+        },
+    };
+    round_trip(&listed(vec![entry("a:b"), entry("č.txt")]));
+    round_trip(&listed(Vec::new()));
+    // A name that leads elsewhere is none.
+    for name in ["", ".", "..", "a/b", "/", "a\0b"] {
+        assert!(refused(&listed(vec![entry(name)])), "{name:?}");
+    }
+    assert!(refused(&listed(vec![entry("a"); MAX_LISTED + 1])));
+}
+
+#[test]
 fn version_35_copies_of_a_machines_files_are_checked() {
     round_trip(&TrayRequest::SetMachineFiles {
         id: 1,
@@ -1147,14 +1186,15 @@ fn version_35_copies_of_a_machines_files_are_checked() {
         size: 5,
         modified: Timestamp(6),
     };
-    let refusal = FileReply::Refused("why".into());
-    for r in [opened, piece(MAX_FILE_PIECE), FileReply::Closed, refusal] {
+    let refusal = FileReply::Refused(FileRefusal::Locked);
+    let whole = piece(MAX_FILE_PIECE);
+    for r in [opened, whole, FileReply::Closed, refusal, FileReply::Wait] {
         round_trip(&reply(r.clone()));
         round_trip(&here(r));
     }
     assert!(refused(&reply(piece(MAX_FILE_PIECE + 1))));
     // Only the own service says that a machine did not answer.
-    let none = FileReply::NoAnswer("why".into());
+    let none = FileReply::NoAnswer;
     assert!(refused(&reply(none.clone())));
     round_trip(&here(none));
 }

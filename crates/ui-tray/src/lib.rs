@@ -5,9 +5,9 @@
 //! ([`window_file`]), the single copy ([`single`]), the icon ([`icon`]),
 //! the user's folders ([`folders`]), the selected rows ([`selection`]),
 //! the right-click menu's actions ([`actions`]), dragging rows out
-//! ([`drag_out`]), copying files of paired computers ([`copying`]), the
-//! work the program
-//! ends after ([`unfinished`]) and, on Linux, the tray
+//! ([`drag_out`]), copying files of paired computers ([`copying`]), giving
+//! them to a paste or a drop ([`peer_files`]), the work the program ends
+//! after ([`unfinished`]) and, on Linux, the tray
 //! process telling the window process what to do ([`window_link`]). The
 //! drawing, the tray icon and the hotkey are in the `centersearch-tray`
 //! program.
@@ -32,6 +32,7 @@ pub mod keys;
 pub mod link;
 pub mod model;
 pub mod open;
+pub mod peer_files;
 pub mod peer_table;
 pub mod placement;
 pub mod player;

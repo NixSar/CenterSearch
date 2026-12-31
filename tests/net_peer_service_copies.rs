@@ -5,7 +5,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use core_protocol::message::{
-    FileAsk, FileReply, MAX_FILE_PIECE, PeerReply, PeerRequest, Timestamp,
+    FileAsk, FileRefusal, FileReply, MAX_FILE_PIECE, PeerReply, PeerRequest, Timestamp,
 };
 use net_peer::{Answer, Node};
 use sha2::{Digest, Sha256};
@@ -16,7 +16,7 @@ use super::*;
 const COPY: u64 = 5;
 
 /// A service with a drive that holds `big.bin`, more than two pieces long,
-/// and the node `a` paired with it.
+/// and the folder `trip`, and the node `a` paired with it.
 struct Giver {
     s: Setup,
     svc: Service,
@@ -35,6 +35,11 @@ fn giver(name: &str) -> Giver {
         .map(|i| (i % 251) as u8)
         .collect();
     fs::write(&big, &bytes).unwrap();
+    let trip = drive.root.join("trip");
+    fs::create_dir_all(trip.join("node_modules")).unwrap();
+    fs::write(trip.join("a.txt"), "text").unwrap();
+    // On Windows the ignore list keeps it out of the index.
+    fs::write(trip.join("node_modules").join("b.js"), "code").unwrap();
     let svc = s.start(vec![drive]);
     let mut tray = Tray::connect(&s);
     let start = Instant::now();
@@ -42,7 +47,7 @@ fn giver(name: &str) -> Giver {
         .status()
         .sources
         .iter()
-        .any(|d| d.state == SourceState::Online && d.entries == 4)
+        .any(|d| d.state == SourceState::Online && d.entries >= 6)
     {
         assert!(start.elapsed() < WAIT, "the drive was not scanned");
         thread::sleep(Duration::from_millis(50));
@@ -70,11 +75,11 @@ fn knows(a: &Node, svc: &Service) {
 }
 
 fn asks(a: &Node, ask: FileAsk) -> Option<FileReply> {
-    let req = PeerRequest::File {
-        id: 3,
-        copy: COPY,
-        ask,
-    };
+    asks_for(a, COPY, ask)
+}
+
+fn asks_for(a: &Node, copy: u64, ask: FileAsk) -> Option<FileReply> {
+    let req = PeerRequest::File { id: 3, copy, ask };
     match a.ask_job("svc", &req)?.run(LIMIT)? {
         PeerReply::File { reply, .. } => Some(reply),
         other => panic!("not about a file: {other:?}"),
@@ -94,7 +99,21 @@ fn piece(a: &Node, offset: usize) -> (Vec<u8>, Option<[u8; 32]>) {
     }
 }
 
-fn refusal(reply: Option<FileReply>) -> String {
+/// The names in the folder at `path` after `after`, and whether each is a
+/// folder.
+fn lists(a: &Node, path: &std::path::Path, after: &str) -> Vec<(String, bool)> {
+    let path = path.display().to_string();
+    let after = after.to_owned();
+    match asks(a, FileAsk::List { path, after }) {
+        Some(FileReply::Listed { entries, more }) => {
+            assert!(!more);
+            entries.into_iter().map(|e| (e.name, e.folder)).collect()
+        }
+        other => panic!("not listed: {other:?}"),
+    }
+}
+
+fn refusal(reply: Option<FileReply>) -> FileRefusal {
     match reply {
         Some(FileReply::Refused(why)) => why,
         other => panic!("not refused: {other:?}"),
@@ -135,14 +154,18 @@ fn a_file_is_given_whole_with_its_sum() {
     assert_eq!(asks(&g.a, FileAsk::Close), Some(FileReply::Closed));
     // Closed: nothing more of it is given.
     let after = refusal(asks(&g.a, FileAsk::Piece { offset: 0 }));
-    assert!(after.contains("interrupted"), "{after}");
+    assert_eq!(after, FileRefusal::Interrupted);
 }
 
 #[test]
 fn a_file_is_given_only_with_permission_which_ends_a_copy_when_taken_away() {
     let g = giver("copy-permission");
-    let why = refusal(opens(&g.a, &g.big));
-    assert!(why.contains("does not allow copying files"), "{why}");
+    assert_eq!(refusal(opens(&g.a, &g.big)), FileRefusal::NotAllowed);
+    let list = FileAsk::List {
+        path: g.big.with_file_name("trip").display().to_string(),
+        after: String::new(),
+    };
+    assert_eq!(refusal(asks(&g.a, list)), FileRefusal::NotAllowed);
 
     g.allow(true);
     g.open_big();
@@ -152,12 +175,12 @@ fn a_file_is_given_only_with_permission_which_ends_a_copy_when_taken_away() {
         offset: MAX_FILE_PIECE as u64,
     };
     let why = refusal(asks(&g.a, next.clone()));
-    assert!(why.contains("does not allow copying files"), "{why}");
+    assert_eq!(why, FileRefusal::NotAllowed);
 
     // Allowed again, the copy that was ended does not go on.
     g.allow(true);
     let why = refusal(asks(&g.a, next));
-    assert!(why.contains("interrupted"), "{why}");
+    assert_eq!(why, FileRefusal::Interrupted);
 
     // An unpaired machine gets no answer at all.
     g.open_big();
@@ -175,11 +198,49 @@ fn only_files_of_the_index_are_given() {
     let settings = g.s.folders.settings_file();
     for path in [&outside, &around, &settings] {
         let why = refusal(opens(&g.a, path));
-        assert!(
-            why.contains("not in the index") || why.contains("CenterSearch's own files"),
-            "{why}"
-        );
+        assert_eq!(why, FileRefusal::NotAvailable, "{path:?}");
+        let list = FileAsk::List {
+            path: path.parent().unwrap().display().to_string(),
+            after: String::new(),
+        };
+        let why = refusal(asks(&g.a, list));
+        assert_eq!(why, FileRefusal::NotAvailable, "{path:?}");
     }
+}
+
+#[test]
+fn a_folder_of_the_index_is_given_with_everything_in_it() {
+    let g = giver("copy-folder");
+    g.allow(true);
+    let trip = g.big.with_file_name("trip");
+    let inner = trip.join("node_modules");
+    let entry = |name: &str, folder| (name.to_owned(), folder);
+    let all = [entry("a.txt", false), entry("node_modules", true)];
+    assert_eq!(lists(&g.a, &trip, ""), all);
+    assert_eq!(lists(&g.a, &trip, "a.txt"), all[1..]);
+    assert_eq!(lists(&g.a, &inner, ""), [entry("b.js", false)]);
+    let opened = opens(&g.a, &inner.join("b.js"));
+    assert!(
+        matches!(opened, Some(FileReply::Opened { size: 4, .. })),
+        "{opened:?}"
+    );
+}
+
+#[test]
+fn a_machine_waits_for_its_turn_after_a_few_files() {
+    let g = giver("copy-turns");
+    g.allow(true);
+    let open = |copy| {
+        let path = g.big.display().to_string();
+        asks_for(&g.a, copy, FileAsk::Open { path }).unwrap()
+    };
+    for copy in 0..4 {
+        assert!(matches!(open(copy), FileReply::Opened { .. }));
+    }
+    assert_eq!(open(4), FileReply::Wait);
+    let closed = asks_for(&g.a, 2, FileAsk::Close);
+    assert_eq!(closed, Some(FileReply::Closed));
+    assert!(matches!(open(4), FileReply::Opened { .. }));
 }
 
 #[test]
@@ -195,7 +256,7 @@ fn a_file_that_changes_on_the_way_is_not_given_further() {
         offset: MAX_FILE_PIECE as u64,
     };
     let why = refusal(asks(&g.a, next));
-    assert!(why.contains("changed while it was copied"), "{why}");
+    assert_eq!(why, FileRefusal::Interrupted);
 }
 
 #[test]
@@ -242,6 +303,10 @@ fn lends(files: bool) -> Answer {
                     end: Some([1; 32]),
                 },
                 FileAsk::Close => FileReply::Closed,
+                FileAsk::List { .. } => FileReply::Listed {
+                    entries: Vec::new(),
+                    more: false,
+                },
             },
         }),
         _ => None,
@@ -293,12 +358,12 @@ fn the_window_copies_through_the_service() {
     assert_eq!(about("b", FileAsk::Piece { offset: 0 }), text);
     assert_eq!(about("b", FileAsk::Close), FileReply::Closed);
     let nobody = about("nobody", FileAsk::Open { path: path.clone() });
-    assert!(matches!(nobody, FileReply::Refused(_)), "{nobody:?}");
+    assert_eq!(nobody, FileReply::Refused(FileRefusal::NotAvailable));
 
     // Gone from the network, the machine may be asked again.
     b.stop();
     let gone = about("b", FileAsk::Open { path });
-    assert!(matches!(gone, FileReply::NoAnswer(_)), "{gone:?}");
+    assert_eq!(gone, FileReply::NoAnswer);
 }
 
 #[test]

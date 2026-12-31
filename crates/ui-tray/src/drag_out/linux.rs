@@ -7,7 +7,7 @@
 #![allow(unsafe_code)]
 
 use crate::actions::linux::clipboard_offers;
-use crate::unfinished;
+use crate::{peer_files, unfinished};
 use raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
     WaylandWindowHandle,
@@ -33,7 +33,20 @@ const LEFT: u32 = 0x110;
 const READ_WITHIN: Duration = Duration::from_secs(10);
 
 /// What the program dropped on may ask for: the types and their bytes.
-pub struct Files(Vec<(String, Vec<u8>)>);
+pub struct Files {
+    offers: Vec<(String, Vec<u8>)>,
+    /// Files of paired computers are only copied.
+    may_move: bool,
+}
+
+impl From<peer_files::Files> for Files {
+    fn from(offers: peer_files::Files) -> Self {
+        Self {
+            offers,
+            may_move: false,
+        }
+    }
+}
 
 struct Order {
     files: Files,
@@ -94,7 +107,10 @@ impl super::Start for Starter {
             .filter(|p| p.symlink_metadata().is_ok())
             .filter_map(|p| p.into_os_string().into_string().ok())
             .collect();
-        Ok((!there.is_empty()).then(|| Files(clipboard_offers(&there, false))))
+        Ok((!there.is_empty()).then(|| Files {
+            offers: clipboard_offers(&there, false),
+            may_move: true,
+        }))
     }
 
     fn start(&mut self, files: Files) -> io::Result<bool> {
@@ -292,13 +308,18 @@ impl State {
         let Some((serial, seat)) = &self.pressed else {
             return Ok(false);
         };
-        let types: Vec<String> = files.0.iter().map(|(t, _)| t.clone()).collect();
+        let types: Vec<String> = files.offers.iter().map(|(t, _)| t.clone()).collect();
+        let actions = if files.may_move {
+            DndAction::Copy | DndAction::Move
+        } else {
+            DndAction::Copy
+        };
         let source = manager.create_data_source(qh, files);
         for t in types {
             source.offer(t);
         }
         if source.version() >= 3 {
-            source.set_actions(DndAction::Copy | DndAction::Move);
+            source.set_actions(actions);
         }
         let device = manager.get_data_device(seat, qh, ());
         device.start_drag(Some(&source), &self.surface, None, *serial);
@@ -432,7 +453,7 @@ impl Dispatch<wl_data_source::WlDataSource, Files> for State {
     ) {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
-                if let Some((_, bytes)) = files.0.iter().find(|(t, _)| *t == mime_type) {
+                if let Some((_, bytes)) = files.offers.iter().find(|(t, _)| *t == mime_type) {
                     // The other program may read slowly, or never. Closing
                     // the window waits for it.
                     let bytes = bytes.clone();
@@ -515,7 +536,8 @@ mod tests {
         let file = dir.join("a é.txt");
         std::fs::write(&file, "x").unwrap();
         let found = Starter::find(vec![dir.join("gone"), file, dir.clone()]);
-        let Files(offers) = found.unwrap().unwrap();
+        let Files { offers, may_move } = found.unwrap().unwrap();
+        assert!(may_move);
         let base = format!("file://{}", dir.display());
         let list = format!("{base}/a%20%C3%A9.txt\r\n{base}\r\n");
         assert_eq!(offers, [("text/uri-list".to_owned(), list.into_bytes())]);

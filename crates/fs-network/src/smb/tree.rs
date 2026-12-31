@@ -108,26 +108,9 @@ impl Shared {
         let _ = (&self.device).write(&fuse::answer(unique, done));
     }
 
-    /// Lines `from` on of the listing of the folder at `path`, as many as
-    /// `room` holds. `full`: with everything about each file, which then has
-    /// its number given out.
+    /// As [`fuse::lines`].
     pub fn lines(&self, path: &str, all: &[Found], from: u64, room: u32, full: bool) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut nodes = self.nodes();
-        for (n, found) in all.iter().enumerate().skip(from as usize) {
-            let line = fuse::line(found, n as u64 + 1);
-            let head = if full { fuse::ENTRY } else { 0 };
-            if out.len() + head + line.len() > room as usize {
-                break;
-            }
-            if full {
-                let folder = found.attributes & FOLDER != 0 && !found.link;
-                let node = nodes.give(&inside(path, &found.name), folder);
-                out.extend(fuse::entry(node, found, self.owner));
-            }
-            out.extend(line);
-        }
-        out
+        fuse::lines(&mut self.nodes(), self.owner, path, all, from, room, full)
     }
 
     /// Answers a question, or has the share it is about do so.
@@ -236,7 +219,7 @@ impl Shared {
             match (&self.device).read(&mut room) {
                 Ok(0) => break,
                 Ok(len) => {
-                    if let Some(q) = fuse::question(&room[..len]) {
+                    if let Some(q) = fuse::question(&room[..len], fuse::Names::Windows) {
                         self.pass(q);
                     }
                 }

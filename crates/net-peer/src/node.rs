@@ -138,7 +138,7 @@ impl Caller<'_> {
         lock(self.store).by_key(&self.key).is_some()
     }
 
-    /// Whether it is still paired and "Allow copying files" is on for it.
+    /// Whether it is still paired and "Allow opening and copying files" is on for it.
     pub fn may_copy(&self) -> bool {
         lock(self.store).by_key(&self.key).is_some_and(|p| p.files)
     }
@@ -403,7 +403,7 @@ impl Node {
         lock(&self.inner.store).change(name, |p| p.on = on)
     }
 
-    /// "Allow copying files". Whether the machine is paired.
+    /// "Allow opening and copying files". Whether the machine is paired.
     pub fn set_files(&self, name: &str, on: bool) -> io::Result<bool> {
         lock(&self.inner.store).change(name, |p| p.files = on)
     }

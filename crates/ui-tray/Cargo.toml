@@ -44,6 +44,21 @@ tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 
 [target.'cfg(windows)'.dependencies]
 global-hotkey = "0.11"
+# The files of paired computers for a paste or a drop: a COM object that
+# reads them when File Explorer does.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+] }
+# What the macro that makes such an object writes refers to this by name.
+windows-core = "0.62"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -66,6 +81,8 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(not(windows))'.dependencies]
+# The files of paired computers as files in a folder, for a paste or a drop.
+fs-network.workspace = true
 # The Linux hotkey (the GlobalShortcuts portal) and the system's look (the
 # Settings portal), on the async-io runtime the tray icon's D-Bus code
 # already uses.

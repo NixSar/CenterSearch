@@ -2,12 +2,12 @@
 //! it holds is decided in [`ui_tray::peer_table`].
 
 use eframe::egui::{self, Rect, Sense, Vec2};
-use ui_tray::copying::Item;
+use ui_tray::copying::{Item, Why};
 use ui_tray::model::full_path;
 use ui_tray::peer_table::KEYS;
-use ui_tray::{columns, rows::Places};
+use ui_tray::{columns, drag_out, peer_files, rows::Places};
 
-use crate::{RowAction, Window, table};
+use crate::{RowAction, Window, copy_view, table};
 
 impl Window {
     /// The table in a panel of its own; nothing while no paired computer
@@ -71,18 +71,26 @@ impl Window {
                     }
                     picked = true;
                 }
-                if response.double_clicked() {
-                    let selected = self.model.peers.selected();
-                    match self.not_opened(&selected) {
-                        Some(why) => self.open_error = Some(why.to_owned()),
-                        None => {
-                            action = selected
-                                .first()
-                                .map(|(machine, r)| RowAction::PeerOpen(Item::of(machine, r)));
-                        }
-                    }
+                if response.double_clicked()
+                    && let Some((machine, row)) = peers.get(i).filter(|(_, r)| !r.is_dir)
+                {
+                    action = Some(RowAction::PeerOpen(vec![Item::of(machine, row)]));
                 }
-                let peers = &mut self.model.peers;
+                if drag_out::pressed(ui, &response) {
+                    let held = ui.input(|i| i.modifiers);
+                    if !selected && held.is_none() && !ui.input(|i| i.any_touches()) {
+                        peers.selection.click(i);
+                        picked = true;
+                    }
+                    let mut rows = peers.selected();
+                    if !peers.selection.contains(i) {
+                        // With Ctrl together with the others, else alone.
+                        rows.retain(|_| held.command);
+                        rows.extend(peers.get(i));
+                    }
+                    let items = rows.iter().map(|(machine, r)| Item::of(machine, r));
+                    self.drag.press_paired(items.collect());
+                }
                 if response.secondary_clicked() {
                     peers.selection.right_click(i);
                     picked = true;
@@ -125,21 +133,28 @@ impl Window {
         let selected = self.model.peers.selected();
         let lines = |texts: Vec<String>| Some(RowAction::Copy(texts.join("\n")));
         let mut chosen = None;
-        let entry = |ui: &mut egui::Ui, label: &str, refused: Option<&str>| {
+        let entry = |ui: &mut egui::Ui, label: &str, refused: Option<Why>| {
             let button = ui.add_enabled(refused.is_none(), egui::Button::new(label));
             match refused {
-                Some(why) => button.on_disabled_hover_text(why).clicked(),
+                Some(why) => button.on_disabled_hover_text(why.text()).clicked(),
                 None => button.clicked(),
             }
         };
-        if entry(ui, "Open", self.not_opened(&selected)) {
-            chosen = selected
-                .first()
-                .map(|(machine, r)| RowAction::PeerOpen(Item::of(machine, r)));
+        let items = |folders: bool| {
+            let rows = selected.iter().filter(|(_, r)| folders || !r.is_dir);
+            rows.map(|(machine, r)| Item::of(machine, r)).collect()
+        };
+        // A folder of another computer is only copied.
+        let files = selected.iter().any(|(_, r)| !r.is_dir);
+        if files && entry(ui, "Open", copy_view::none_opened(&selected)) {
+            chosen = Some(RowAction::PeerOpen(items(false)));
         }
-        if entry(ui, "Copy to folder…", self.none_copied(&selected)) {
-            let items = selected.iter().map(|(machine, r)| Item::of(machine, r));
-            chosen = Some(RowAction::PeerCopy(items.collect()));
+        let refused = copy_view::none_copied(&selected);
+        if entry(ui, "Copy", refused.or_else(peer_files::missing)) {
+            chosen = Some(RowAction::PeerClipboard(items(true)));
+        }
+        if entry(ui, "Copy to folder…", refused) {
+            chosen = Some(RowAction::PeerCopy(items(true)));
         }
         ui.separator();
         if ui.button("Copy name").clicked() {

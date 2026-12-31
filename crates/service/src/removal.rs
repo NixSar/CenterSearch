@@ -52,8 +52,12 @@ const WINDOW: &[&str] = &["window", "actions", "history", "searches", "copies"];
 const SERVICE: &[&str] = &["service"];
 
 /// Whether it is one of the files `own` of a settings folder: `window.toml`
-/// and so on, one being written, and those set aside.
+/// and so on, one being written, those set aside, and the lock of the list of
+/// copies.
 fn is_own_file(name: &str, own: &[&str]) -> bool {
+    if name == "copies.lock" {
+        return own.contains(&"copies");
+    }
     own.iter()
         .filter_map(|file| name.strip_prefix(file)?.strip_prefix(".toml"))
         .any(|rest| {
@@ -158,6 +162,7 @@ mod tests {
             "window.toml.bad.key",
             "windows.toml",
             "service.toml",
+            "window.lock",
             "toml",
         ] {
             assert!(!is_own_file(other, WINDOW), "{other}");
@@ -177,7 +182,7 @@ mod tests {
     #[test]
     fn a_settings_folder_goes_unless_it_holds_something_else() {
         let folder = test_folder("removal");
-        for name in ["window.toml", "history.toml.bad", "my.key"] {
+        for name in ["window.toml", "history.toml.bad", "copies.lock", "my.key"] {
             std::fs::write(folder.join(name), "x").unwrap();
         }
         assert_eq!(delete_window_folder(&folder), [""; 0]);

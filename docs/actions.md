@@ -44,8 +44,8 @@ A drop does what a drag from the file manager does:
 
 Files that are gone, on a drive that is not connected, or with a path that is
 too long are left out. The program dropped on does the moving; CenterSearch
-deletes nothing. Results of paired computers cannot be dragged. On Linux it
-needs a Wayland desktop.
+deletes nothing. Results of paired computers are only copied, never moved
+([machines.md](machines.md)). On Linux it needs a Wayland desktop.
 
 ## The menu
 
@@ -79,8 +79,8 @@ needs a Wayland desktop.
 
 ### Copy and Cut
 
-Copy and Cut put the files on the clipboard. Pasting in Explorer or in a
-Linux file manager then copies or moves them.
+Copy, or Ctrl+C, and Cut put the files on the clipboard. Pasting in Explorer or
+in a Linux file manager then copies or moves them.
 
 ### Share paths
 
@@ -88,8 +88,7 @@ Linux file manager then copies or moves them.
 - Copy names: the names only, one per line.
 - Copy for command line: the paths in quotes, separated by spaces.
 - Save as TXT file…: the full paths, one per line.
-- Save as CSV file…: the window's columns (name, path, size in bytes, date
-  modified), in UTF-8 with a byte order mark, so Excel reads letters such
+- Save as CSV file…: name, path, size in bytes and date modified, in UTF-8 with a byte order mark, so Excel reads letters such
   as é.
 
 Saving opens the usual save window in the folder used last. The file name

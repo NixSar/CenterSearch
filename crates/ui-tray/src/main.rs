@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use std::ops::Range;
 
 use core_protocol::message::{ResultRow, RowOpen, Sort};
+use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{self, Align2, FontId, Key, Modifiers, Rect, Sense, Vec2, pos2};
 use shell::Action;
 use ui_tray::actions::custom::{self, CustomAction};
@@ -207,6 +208,8 @@ fn main() -> eframe::Result<()> {
             shell::open(saved, !file.remember);
             system_look::follow(cc.egui_ctx.clone());
             ui_tray::actions::probe();
+            #[cfg(not(windows))]
+            std::thread::spawn(ui_tray::peer_files::clean);
             let mut notes = args.notes;
             #[cfg(windows)]
             let (tray, hotkey) = {
@@ -387,12 +390,17 @@ fn main() -> eframe::Result<()> {
     );
     // The window is gone; deleting and custom actions run to their end.
     #[cfg(not(windows))]
-    if unfinished::any()
+    if (unfinished::any() || ui_tray::peer_files::any())
         && let Ok(socket) = ui_tray::window_link::socket_path()
     {
-        ui_tray::window_link::finish(&socket, unfinished::wait);
+        ui_tray::window_link::finish(&socket, || {
+            unfinished::wait();
+            ui_tray::peer_files::wait();
+        });
     }
     unfinished::wait();
+    #[cfg(not(windows))]
+    ui_tray::peer_files::end();
     ended
 }
 
@@ -470,6 +478,10 @@ fn copy_text(ctx: &egui::Context, text: String) {
     }
 }
 
+fn too_many() -> String {
+    format!("Select at most {} items", format::count(MAX_ACTION_ROWS))
+}
+
 /// What the right-click menu or a key asks for a row.
 #[derive(Clone)]
 enum RowAction {
@@ -481,8 +493,10 @@ enum RowAction {
     Link(String),
     /// A plugin row's file: shown to the user before it opens.
     PluginFile(String),
-    /// A paired computer's file, copied here first.
-    PeerOpen(Item),
+    /// Files of paired computers, copied here first.
+    PeerOpen(Vec<Item>),
+    /// Files of paired computers, to be pasted.
+    PeerClipboard(Vec<Item>),
     /// Files of paired computers, into a folder the user chooses.
     PeerCopy(Vec<Item>),
 }
@@ -672,9 +686,9 @@ struct Window {
     /// Rows to a screen, from the last frame.
     page: u32,
     /// Column widths, shares of the row.
-    widths: [f32; 4],
+    widths: columns::Widths,
     /// The same of the paired computers' table.
-    peer_widths: [f32; 5],
+    peer_widths: columns::PeerWidths,
     file_path: Option<PathBuf>,
     /// `window.toml` may be written.
     writable: bool,
@@ -1091,7 +1105,11 @@ impl Window {
             self.follow.forget();
             self.model.peers.selection.clear();
             self.scroll_to = self.selection.focus();
+            // Ctrl+C is the results' from here on.
+            search_box::deselect(ctx);
+            ctx.with_plugin(LabelSelectionState::clear_selection);
         }
+        self.copy_key(ctx);
         if enter
             && let Some(i) = self.selection.focus()
             && let Some(row) = self.model.row(i)
@@ -1102,6 +1120,33 @@ impl Window {
                 RowAction::Open(Path::new(&row.folder).join(&row.name))
             };
             self.do_row(ctx, action);
+        }
+    }
+
+    /// Ctrl+C: the selected rows, unless text is selected.
+    fn copy_key(&mut self, ctx: &egui::Context) {
+        let rows = !self.selection.is_empty() || !self.model.peers.selection.is_empty();
+        let text = ctx.with_plugin(|s: &mut LabelSelectionState| s.has_selection());
+        if !rows || text == Some(true) || search_box::has_selection(ctx) {
+            return;
+        }
+        let pressed = ctx.input_mut(|i| {
+            let before = i.events.len();
+            i.events.retain(|e| !matches!(e, egui::Event::Copy));
+            i.events.len() < before
+        });
+        if !pressed {
+            return;
+        }
+        if self.selection.is_empty() {
+            let rows = self.model.peers.selected();
+            let items = rows.iter().map(|(machine, r)| Item::of(machine, r));
+            let action = RowAction::PeerClipboard(items.collect());
+            self.do_row(ctx, action);
+        } else if self.selection.count() > MAX_ACTION_ROWS {
+            self.open_error = Some(too_many());
+        } else if actions::clipboard_available() {
+            self.start_act(ctx, Act::Copy);
         }
     }
 
@@ -1442,7 +1487,7 @@ impl Window {
                     // On the path column: the folder the entry is in.
                     let on_path = response
                         .interact_pointer_pos()
-                        .is_some_and(|p| table::cell(rect, &edges, 1).contains(p));
+                        .is_some_and(|p| table::cell(rect, &edges, columns::PATH).contains(p));
                     action = Some(if row.cut {
                         RowAction::TooLong
                     } else if on_path {
@@ -1484,13 +1529,7 @@ impl Window {
     fn row_menu(&mut self, ui: &mut egui::Ui) -> Option<Act> {
         let selected = self.selection.count();
         if selected > MAX_ACTION_ROWS {
-            ui.add_enabled(
-                false,
-                egui::Button::new(format!(
-                    "Select at most {} items",
-                    format::count(MAX_ACTION_ROWS)
-                )),
-            );
+            ui.add_enabled(false, egui::Button::new(too_many()));
             return None;
         }
         let ranges = self.selection.ranges().to_vec();
@@ -1608,6 +1647,9 @@ impl Window {
     fn run_drag(&mut self, ctx: &egui::Context) {
         if !self.drag.is_on() {
             return;
+        }
+        if let Some(items) = self.drag.pulled_paired(ctx) {
+            self.drag_from_peers(ctx, items);
         }
         let model = &self.model;
         let pull = self
@@ -2204,7 +2246,8 @@ impl Window {
             RowAction::Copy(text) => copy_text(ctx, text),
             RowAction::Link(link) => self.confirm_link = Some((link, true)),
             RowAction::PluginFile(path) => self.confirm_link = Some((path, false)),
-            RowAction::PeerOpen(item) => self.open_from_peer(ctx, item),
+            RowAction::PeerOpen(items) => self.open_from_peers(ctx, items),
+            RowAction::PeerClipboard(items) => self.peers_to_clipboard(ctx, items),
             RowAction::PeerCopy(items) => self.copy_from_peers(ctx, items),
             RowAction::TooLong => {
                 self.open_error = Some(

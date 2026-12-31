@@ -35,10 +35,11 @@ pub struct WindowFile {
     pub position: Option<[f32; 2]>,
     pub scale: f32,
     /// Column widths, shares of the row.
-    pub columns: [f32; 4],
+    #[serde(deserialize_with = "own_columns")]
+    pub columns: columns::Widths,
     /// The same of the paired computers' table.
     #[serde(deserialize_with = "peer_columns")]
-    pub peer_columns: [f32; 5],
+    pub peer_columns: columns::PeerWidths,
     pub sort: SortKey,
     pub descending: bool,
     /// The window opens with the saved size and place; otherwise centered.
@@ -120,8 +121,12 @@ fn history_width<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
     width_in(d, HISTORY_WIDTH)
 }
 
-fn peer_columns<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; 5], D::Error> {
-    let widths: Option<[f32; 5]> = toml::Value::deserialize(d)?.try_into().ok();
+fn own_columns<'de, D: Deserializer<'de>>(d: D) -> Result<columns::Widths, D::Error> {
+    Ok(columns::saved(d)?.unwrap_or(columns::DEFAULT))
+}
+
+fn peer_columns<'de, D: Deserializer<'de>>(d: D) -> Result<columns::PeerWidths, D::Error> {
+    let widths: Option<columns::PeerWidths> = toml::Value::deserialize(d)?.try_into().ok();
     Ok(widths
         .filter(|w| columns::valid(w))
         .unwrap_or(columns::PEER_DEFAULT))
@@ -277,8 +282,8 @@ mod tests {
             size: [1200.0, 700.0],
             position: Some([-1500.0, 40.0]),
             scale: 1.5,
-            columns: [0.4, 0.3, 0.1, 0.2],
-            peer_columns: [0.3, 0.3, 0.1, 0.1, 0.2],
+            columns: [0.3, 0.1, 0.2, 0.1, 0.2, 0.1],
+            peer_columns: [0.2, 0.1, 0.2, 0.1, 0.1, 0.1, 0.2],
             sort: SortKey::Size,
             descending: true,
             remember: false,
@@ -336,6 +341,16 @@ mod tests {
     }
 
     #[test]
+    fn widths_saved_for_fewer_columns_give_way_to_the_standard_ones() {
+        let text = "sort = \"Name\"\ncolumns = [0.4, 0.3, 0.1, 0.2]\n\
+                    peer_columns = [0.3, 0.3, 0.1, 0.1, 0.2]";
+        let f = parse(text).unwrap();
+        assert_eq!(f.columns, columns::DEFAULT);
+        assert_eq!(f.peer_columns, columns::PEER_DEFAULT);
+        assert_eq!(f.sort, SortKey::Name);
+    }
+
+    #[test]
     fn a_damaged_file_is_set_aside() {
         let dir = folder("damaged");
         std::fs::create_dir_all(&dir).unwrap();
@@ -343,7 +358,8 @@ mod tests {
         for (i, text) in [
             "size = [",
             "size = [10.0, 10.0]",
-            "columns = [0.9, 0.9, 0.9, 0.9]",
+            "columns = [0.9, 0.9, 0.9, 0.9, 0.9, 0.9]",
+            "columns = \"x\"",
             "scale = 0.0",
             "sort = \"Nowhere\"",
             "unknown = 1",

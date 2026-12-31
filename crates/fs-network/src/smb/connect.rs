@@ -137,7 +137,12 @@ fn shown<'a>(tree: &'a mut Option<Tree>, top: &str) -> io::Result<&'a Tree> {
             .create(top)?;
         let device = sys::mount(Path::new(top))?;
         let (user, group) = sys::this_user();
-        *tree = Some(Tree::start(device, Owner { user, group })?);
+        let owner = Owner {
+            user,
+            group,
+            all_read: false,
+        };
+        *tree = Some(Tree::start(device, owner)?);
     }
     tree.as_ref().ok_or_else(|| io::ErrorKind::NotFound.into())
 }

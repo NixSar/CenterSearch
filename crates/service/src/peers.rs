@@ -56,10 +56,9 @@ pub(crate) const NOT_PAIRED: &str = "That computer is not paired. Pair it in Set
 pub(crate) const NOT_THERE: &str = "That computer is not on the network. CenterSearch must be \
      running there, with sharing turned on.";
 pub(crate) const NO_ANSWER: &str = "That computer did not answer. Try again.";
-const FULL: &str = "No more computers can be paired: the limit in Settings > Network is \
-     reached. Raise the limit or unpair a computer.";
-const THEY_ARE_FULL: &str = "The other computer can't be paired with more computers: the limit \
-     in its Settings > Network is reached. Raise the limit there or unpair a computer there.";
+const FULL: &str = "Pairing limit reached. Raise it or unpair a computer.";
+const THEY_ARE_FULL: &str =
+    "Pairing limit reached on the other computer. Raise it or unpair a computer there.";
 const NOT_TAKEN: &str = "The other computer did not accept this password or key file. Use the one set up there. After a wrong one, wait up to a minute before the next try.";
 /// A machine whose password or key file did not open waits this long
 /// before its next one is looked at, and twice as long after each further
@@ -196,7 +195,7 @@ impl Limits {
     }
 }
 
-/// Settings > Network > "Paired computers, at most" and "Results from each
+/// Settings > Network > "Maximum paired computers" and "Maximum results per
 /// computer". Machines paired already stay.
 pub(crate) fn set_limits(shared: &Shared, limits: Limits) -> Result<(), String> {
     let saved = {
@@ -284,7 +283,8 @@ pub(crate) fn set_machine_on(shared: &Shared, machine: &str, on: bool) -> Result
     change(shared, |n| n.set_on(machine, on))
 }
 
-/// "Allow copying files". Turned off, what the machine copies ends.
+/// "Allow opening and copying files". Turned off, what the machine copies
+/// ends.
 pub(crate) fn set_machine_files(shared: &Shared, machine: &str, on: bool) -> Result<(), String> {
     change(shared, |n| n.set_files(machine, on))?;
     if !on && let Some(key) = shared.peers.with_node(|n| n.key_of(machine)).flatten() {

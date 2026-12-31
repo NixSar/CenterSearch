@@ -11,6 +11,7 @@ mod ask;
 mod discover;
 mod identity;
 mod listen;
+pub mod listing;
 pub mod local;
 mod node;
 mod pairing;
@@ -73,7 +74,7 @@ pub struct Machine {
     pub online: bool,
     /// "Include in search"; `false` for a machine not paired.
     pub on: bool,
-    /// "Allow copying files"; `false` for a machine not paired.
+    /// "Allow opening and copying files"; `false` for a machine not paired.
     pub files: bool,
 }
 

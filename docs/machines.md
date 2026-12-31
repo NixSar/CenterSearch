@@ -42,8 +42,8 @@ answer. A paired computer has its state:
 - "Offline": not seen on the network now.
 - "File names only" or "File names and text": what a search finds there.
 
-Two numbers above the list: "Paired computers, at most" (10, from 1 to 32) and
-"Results from each computer" (50, from 10 to 1,000). When the most are paired,
+Two numbers above the list: "Maximum paired computers" (10, from 1 to 32) and
+"Maximum results per computer" (50, from 10 to 1,000). When the most are paired,
 no code is shown and a further pairing is refused on both computers. Computers
 already paired stay when the number is lowered.
 
@@ -91,15 +91,16 @@ as you type it is not wiped.
 
 A search asks every included paired computer that is online, beside this
 computer's own index. The rows of all of them come in one table below the
-results, with the columns Name, Path, Size, Date modified and Computer. Its order
-and column widths are its own. A sort by name, path, size or date asks the
-computers again; one by computer orders the rows that are there. The line above
-the table says how many rows are shown of how many were found. A computer that
-finds nothing, is off or does not answer within 3 seconds is not shown.
+results, with the columns Name, Type, Path, Size, Date modified, Date created
+and Computer. Its order and column widths are its own. A sort by any other
+column asks the computers again; one by computer orders the rows that are there.
+The line above the table says how many rows are shown of how many were found. A
+computer that finds nothing, is off or does not answer within 3 seconds is not
+shown.
 
-Right-click a row for "Open", "Copy to folder…", "Copy name" and "Copy full
-path"; the first two are described under "Opening and copying files". With the
-preview pane on, click an image, a
+Right-click a row for "Open", "Copy", "Copy to folder…", "Copy name" and "Copy
+full path"; the first three are described under "Opening and copying files".
+With the preview pane on, click an image, a
 PDF, a video, music, a text file or a document to see it: the other computer
 draws the page, or reads the text, and sends it over the encrypted connection.
 The text of Office, OpenDocument, RTF and EPUB files is the stored one: it is
@@ -117,7 +118,7 @@ version of CenterSearch on both.
 
 What another computer is sent: the search text with its filters, the saved
 searches the text uses, and the sort order; for a preview the path of the file,
-the page and the search text; for a copy the path of the file; and for "Unlock text search…" the password, a
+the page and the search text; for a copy the paths of the files and folders; and for "Unlock text search…" the password, a
 hash of the key file, or both. What a search sends back: names, folders, sizes
 and dates of the rows found, from sources that are online. Everything travels
 encrypted between the two computers' keys (Noise IK, X25519,
@@ -142,25 +143,37 @@ next search.
 
 ## Opening and copying files
 
-A paired computer gets files from this one only while "Allow copying files" is
-on for it in Settings > Network here. It is off until you turn it on. It is
-checked for every piece that is sent, so turning it off, or unpairing, ends a
-copy that is running.
+A paired computer gets files from this one only while "Allow opening and copying
+files" is on for it in Settings > Network here. It is off until you turn it on.
+It is checked for every piece that is sent, so turning it off, or unpairing,
+ends a copy that is running.
 
-- Only files in the index are given, and only those CenterSearch may open:
-  no folders, nothing reached through a link, no file that is only online, and
-  none of CenterSearch's own files.
-- "Copy to folder…" copies the selected files one after another. One that fails
-  does not stop the others; those not copied are listed with the reason. A file
-  of the same name is never replaced: the copy gets a number, as in
-  `plan (2).pdf`.
+- Files in the index are given, and folders in the index with everything in
+  them, also what the index leaves out. Only what CenterSearch may open is
+  given: nothing reached through a link, nothing on another drive mounted in the
+  folder, no file stored only in the cloud, and none of CenterSearch's own files.
+- Ctrl+C and Ctrl+V, or dragging, copy files and folders into a folder of your
+  file manager, which shows the progress. Nothing is fetched before you paste or
+  drop. They are only copied, never moved. On Linux this needs the package
+  `fuse3`. What was copied with Ctrl+C can be pasted until you quit
+  CenterSearch.
+- "Copy to folder…" copies the selected files and folders one after another.
+  More can be added while it runs. What fails does not stop the others and is
+  listed with the reason. Nothing is replaced: a copy whose name is taken gets a
+  number, as in `plan (2).pdf`.
 - "Open" and a double-click copy the file into the folder `opened` beside the
   index, read-only, and open it from there. The folder is emptied when the
-  service starts. Programs and scripts are not opened, only copied.
-- A file is sent in pieces of up to 1 MB. It is written under a temporary name
-  and gets its own only after its size and SHA-256 checksum were found right.
-  A file that changes while it is copied is not kept.
+  service starts. Folders are not opened, and programs and scripts are only
+  copied.
+- A computer gives up to 4 files at a time to each paired one. Further ones wait
+  for their turn.
+- A file is sent in pieces of up to 1 MB. "Copy to folder…" and "Open" write it
+  under a temporary name, and it gets its own only after its size and SHA-256
+  checksum were found right. A file that changes while it is copied is not kept.
+- Windows marks copied files as coming from another computer. Files that are
+  pasted or dropped there get the time of the copy as their date modified; all
+  others keep theirs.
 - When the connection drops, the copy waits up to 30 seconds and goes on where it
   was. After Cancel or a failure the unfinished file is deleted.
-- The log gives the reason when a copy is refused, without the names of files or
-  computers.
+- The log counts refused copies and gives the reason of the last, without the
+  names of files or computers.

@@ -219,6 +219,40 @@ fn a_pull_is_told_from_a_click() {
 }
 
 #[test]
+fn files_of_paired_computers_are_told_once_when_they_are_pulled() {
+    let ctx = egui::Context::default();
+    let mut drag = DragOut::new(Fake::default());
+    let (at, near, far) = (pos2(50.0, 50.0), pos2(53.0, 50.0), pos2(80.0, 55.0));
+    let mut told = Vec::new();
+    for (i, to) in [at, near, far, far].into_iter().enumerate() {
+        let mut events = vec![Event::PointerMoved(to)];
+        if i == 0 {
+            events.push(button(at, PointerButton::Primary, true));
+            drag.press_paired(vec![Item::of("laptop", &row("plan.txt"))]);
+        }
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            let items = drag.pulled_paired(ui.ctx());
+            told.push(items.map(|items| items.len()));
+        });
+    }
+    assert_eq!(told, [None, None, Some(1), None]);
+    let (wake, woken) = mpsc::channel();
+    let begun = drag.begin_with(
+        || Ok(Some(vec!["a".into()])),
+        move || wake.send(()).unwrap(),
+    );
+    assert_eq!(begun, Step::Nothing);
+    woken.recv_timeout(Duration::from_secs(10)).unwrap();
+    let step = drag.step(true, 9, |_| panic!("gathered"), || ());
+    assert_eq!(step, Step::Started);
+    assert_eq!(drag.starter.started, [vec![PathBuf::from("a")]]);
+}
+
+#[test]
 fn a_finger_scrolls_and_drags_nothing() {
     let (at, far) = (pos2(50.0, 80.0), pos2(50.0, 20.0));
     let touch = |phase, pos| Event::Touch {

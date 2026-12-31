@@ -14,10 +14,15 @@ const PROGRAM: &str = "/usr/bin/fusermount3";
 const SOCKET: &str = "_FUSE_COMMFD";
 const LIMIT: Duration = Duration::from_secs(10);
 
+/// Whether this system has FUSE.
+pub(crate) fn can_mount() -> bool {
+    Path::new(PROGRAM).exists() && Path::new("/dev/fuse").exists()
+}
+
 /// Mounts at the empty folder `point`, for this user alone. `ENOPKG`: this
 /// system has no FUSE.
 pub(crate) fn mount(point: &Path) -> io::Result<File> {
-    if !Path::new(PROGRAM).exists() || !Path::new("/dev/fuse").exists() {
+    if !can_mount() {
         return Err(io::Error::from_raw_os_error(libc::ENOPKG));
     }
     let (ours, theirs) = UnixStream::pair()?;

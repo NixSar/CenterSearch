@@ -4,36 +4,73 @@
 
 mod free;
 pub mod names;
+pub mod reading;
 pub mod unfinished_files;
 
+use std::cell::Cell;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use channel::Framed;
 use core_protocol::message::{
-    FileAsk, FileReply, MAX_FILE_PIECE, OPENED_FOLDER, ResultRow, RowOpen, ServiceReply,
-    TrayRequest,
+    FileAsk, FileEntry, FileRefusal, FileReply, MAX_FILE_PIECE, MAX_PATH, OPENED_FOLDER, ResultRow,
+    RowOpen, ServiceReply, Timestamp, TrayRequest,
 };
 use sha2::{Digest, Sha256};
 
 use crate::{format, link, model, unfinished};
 use unfinished_files::UnfinishedFiles;
 
-pub const NOT_ALLOWED: &str = "That computer does not allow copying files. Turn on \"Allow copying \
-     files\" for this computer in Settings > Network there.";
-pub const FOLDER: &str = "Only files are copied, not folders.";
-pub const TOO_LONG: &str = "The name or path of this file is too long to copy it.";
-pub const PROGRAM: &str = "Programs and scripts are not opened from another computer. Copy the \
-     file to a folder instead.";
-const DAMAGED: &str = "The copy is not the same as the file on that computer. Copy it again.";
-const LOST: &str = "The connection to the CenterSearch service was lost. Copy the file again.";
+/// Why a file is not copied or opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    NotAllowed,
+    Program,
+    NotAvailable,
+    OnlineOnly,
+    Locked,
+    Interrupted,
+    NoSpace,
+    CannotSave,
+    /// Linux without it cannot show files that are elsewhere.
+    NoFuse,
+}
+
+impl Why {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::NotAllowed => "Not allowed",
+            Self::Program => "Programs can only be copied",
+            Self::NotAvailable => "Not available",
+            Self::OnlineOnly => "Stored only in the cloud",
+            Self::Locked => "Locked by a program",
+            Self::Interrupted => "Interrupted",
+            Self::NoSpace => "Not enough space",
+            Self::CannotSave => "Can't save in this folder",
+            Self::NoFuse => "Needs the package fuse3",
+        }
+    }
+}
+
+impl From<FileRefusal> for Why {
+    fn from(refusal: FileRefusal) -> Self {
+        match refusal {
+            FileRefusal::NotAllowed => Self::NotAllowed,
+            FileRefusal::NotAvailable => Self::NotAvailable,
+            FileRefusal::OnlineOnly => Self::OnlineOnly,
+            FileRefusal::Locked => Self::Locked,
+            FileRefusal::Interrupted => Self::Interrupted,
+        }
+    }
+}
 
 /// How long a computer that does not answer is asked again.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -48,14 +85,20 @@ fn random() -> u64 {
     std::hash::RandomState::new().build_hasher().finish()
 }
 
-/// A file to copy.
+/// A file or folder to copy.
 #[derive(Debug, Clone)]
 pub struct Item {
     pub machine: String,
     pub path: String,
     pub name: String,
+    pub folder: bool,
+    pub size: u64,
+    pub modified: Timestamp,
+    /// That computer told the size and the date just now; else they are
+    /// those of its index.
+    pub exact: bool,
     /// Why it cannot be copied, known before that computer is asked.
-    pub refused: Option<&'static str>,
+    pub refused: Option<Why>,
 }
 
 impl Item {
@@ -64,21 +107,46 @@ impl Item {
             machine: machine.to_owned(),
             path: model::full_path(row),
             name: row.name.clone(),
+            folder: row.is_dir,
+            size: row.size,
+            modified: row.modified,
+            exact: false,
             refused: not_copied(row),
+        }
+    }
+
+    /// What is in this folder under the name of `entry`.
+    pub fn child(&self, entry: &FileEntry) -> Self {
+        // The other computer's separator, not this one's.
+        let separator = if self.path.starts_with('/') {
+            '/'
+        } else {
+            '\\'
+        };
+        let folder = self.path.trim_end_matches(separator);
+        let path = format!("{folder}{separator}{}", entry.name);
+        Self {
+            machine: self.machine.clone(),
+            refused: (path.len() > MAX_PATH).then_some(Why::NotAvailable),
+            path,
+            name: entry.name.clone(),
+            folder: entry.folder,
+            size: entry.size,
+            modified: entry.modified,
+            exact: true,
         }
     }
 }
 
-/// Why the file of a row cannot be copied; `None` when it can.
-pub fn not_copied(row: &ResultRow) -> Option<&'static str> {
-    if row.is_dir {
-        Some(FOLDER)
+/// Why the file or folder of a row cannot be copied; `None` when it can.
+pub fn not_copied(row: &ResultRow) -> Option<Why> {
+    if row.open != RowOpen::Copy && !row.cut {
+        Some(Why::NotAllowed)
     } else if row.cut {
-        Some(TOO_LONG)
-    } else if row.open == RowOpen::Copy {
-        None
+        // Its whole path is not known here.
+        Some(Why::NotAvailable)
     } else {
-        Some(NOT_ALLOWED)
+        None
     }
 }
 
@@ -94,47 +162,94 @@ pub enum Goal {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Progress {
     pub name: String,
-    /// Which file it is, from 1, and of how many.
+    /// Which file it is, from 1, and of how many known by now.
     pub number: usize,
     pub of: usize,
     pub done: u64,
     pub size: u64,
 }
 
-/// What came of it.
-#[derive(Debug, Default)]
-pub struct Outcome {
-    /// The files not copied, by name, and why.
-    pub failed: Vec<(String, String)>,
-    /// The file to open.
-    pub open: Option<PathBuf>,
+/// What the copying tells.
+#[derive(Debug, PartialEq, Eq)]
+pub enum News {
+    /// This file or folder was not copied.
+    Failed(String, Why),
+    /// This file is there to be opened.
+    Open(PathBuf),
+    /// Nothing is left to copy.
+    Over,
 }
 
-/// Copying in the background.
+/// What waits to be copied.
+#[derive(Default)]
+struct Queue(Mutex<Waiting>);
+
+#[derive(Default)]
+struct Waiting {
+    items: VecDeque<(Item, Goal)>,
+    /// Files in all, copied ones too.
+    total: usize,
+    /// Nothing more is taken.
+    over: bool,
+}
+
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, items: Vec<Item>, goal: &Goal) -> Result<(), Vec<Item>> {
+        let mut waiting = self.lock();
+        if waiting.over {
+            return Err(items);
+        }
+        waiting.total += items.len();
+        let items = items.into_iter().map(|item| (item, goal.clone()));
+        waiting.items.extend(items);
+        Ok(())
+    }
+
+    /// The next one; with `None` the queue is over.
+    fn next(&self) -> Option<(Item, Goal)> {
+        let mut waiting = self.lock();
+        let next = waiting.items.pop_front();
+        waiting.over = next.is_none();
+        next
+    }
+
+    fn end(&self) {
+        let mut waiting = self.lock();
+        waiting.items.clear();
+        waiting.over = true;
+    }
+}
+
+/// Copying in the background, one file after another.
 pub struct Copying {
-    /// The files are to be opened.
-    pub opens: bool,
+    queue: Arc<Queue>,
     progress: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
-    outcome: Receiver<Outcome>,
+    news: Receiver<News>,
 }
 
 impl Copying {
     /// `wake` is called when there is something new to show.
     pub fn start(
         items: Vec<Item>,
-        goal: Goal,
+        goal: &Goal,
         unfinished_files: UnfinishedFiles,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
+        let queue = Arc::new(Queue::default());
+        let _ = queue.add(items, goal);
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
-        let (send, outcome) = mpsc::channel();
+        let (send, news) = mpsc::channel();
         let copying = Self {
-            opens: matches!(goal, Goal::Open(_)),
+            queue: queue.clone(),
             progress: progress.clone(),
             cancel: cancel.clone(),
-            outcome,
+            news,
         };
         let work = unfinished::begin();
         thread::Builder::new()
@@ -145,20 +260,30 @@ impl Copying {
                     *progress.lock().unwrap_or_else(PoisonError::into_inner) = p.clone();
                     wake();
                 };
+                let tell = |news| {
+                    let _ = send.send(news);
+                    wake();
+                };
                 let copier = Copier {
+                    queue: &queue,
+                    begun: Cell::new(0),
                     unfinished_files,
                     cancel: &cancel,
                     show: &show,
+                    tell: &tell,
                     patience: PATIENCE,
                     pause: PAUSE,
                     free: free::bytes,
                     write: |file, bytes| file.write_all(bytes),
                 };
-                let source = |item: &Item| Service::new(&item.machine, cancel.clone());
-                let _ = send.send(copier.run(&items, &goal, source));
-                wake();
+                copier.run(|item: &Item| Service::new(&item.machine, cancel.clone()));
             })?;
         Ok(copying)
+    }
+
+    /// Copies these too, after the others; gives them back when it is over.
+    pub fn add(&self, items: Vec<Item>, goal: &Goal) -> Result<(), Vec<Item>> {
+        self.queue.add(items, goal)
     }
 
     pub fn progress(&self) -> Progress {
@@ -168,30 +293,33 @@ impl Copying {
             .clone()
     }
 
+    /// Stops it, and what waits is not copied.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        // What is added from now on needs another one.
+        self.queue.end();
     }
 
-    /// What came of it, once it is over.
-    pub fn outcome(&self) -> Option<Outcome> {
-        match self.outcome.try_recv() {
-            Ok(outcome) => Some(outcome),
+    /// The next thing it tells, if there is one.
+    pub fn news(&self) -> Option<News> {
+        match self.news.try_recv() {
+            Ok(news) => Some(news),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Outcome::default()),
+            Err(TryRecvError::Disconnected) => Some(News::Over),
         }
     }
 }
 
-/// The line about the copying: "Copying plan.pdf: 12 MB of 2 GB (file 1 of
-/// 3)".
+/// The line about the copying: "Copying 2 of 3: plan.pdf, 223 MB of 2.1 GB".
 pub fn line(p: &Progress, opens: bool) -> String {
-    let what = if opens { "Opening" } else { "Copying" };
-    let mut line = format!("{what} {}", p.name);
+    let mut line = if opens {
+        format!("Opening {}", p.name)
+    } else {
+        let count = |n: usize| format::count(n as u64);
+        format!("Copying {} of {}: {}", count(p.number), count(p.of), p.name)
+    };
     if p.size > 0 {
-        line += &format!(": {} of {}", format::size(p.done), format::size(p.size));
-    }
-    if p.of > 1 {
-        line += &format!(" (file {} of {})", p.number, p.of);
+        line += &format!(", {} of {}", format::size(p.done), format::size(p.size));
     }
     line
 }
@@ -222,11 +350,11 @@ impl Service {
         }
     }
 
-    /// The answer; an error when the service is not there or gave none.
-    fn answer(&mut self, ask: FileAsk) -> Result<FileReply, String> {
+    /// The answer; `None` when the service is not there or gave none.
+    fn answer(&mut self, ask: FileAsk) -> Option<FileReply> {
         let mut link = match self.link.take() {
             Some(link) => link,
-            None => link::connect(&link::service_name())?,
+            None => link::connect(&link::service_name()).ok()?,
         };
         self.last_id += 1;
         let request = TrayRequest::File {
@@ -235,46 +363,47 @@ impl Service {
             copy: self.copy,
             ask,
         };
-        let lost = |_| LOST.to_owned();
-        link.send(&request).map_err(lost)?;
+        link.send(&request).ok()?;
         let start = Instant::now();
         while !self.cancel.load(Ordering::SeqCst) && start.elapsed() < ANSWER {
-            match link.poll().map_err(lost)? {
+            match link.poll().ok()? {
                 Some(ServiceReply::File { id, reply }) if id == self.last_id => {
                     self.link = Some(link);
-                    return Ok(reply);
+                    return Some(reply);
                 }
                 Some(_) => {}
                 None if link.is_closed() => break,
                 None => thread::sleep(Duration::from_millis(1)),
             }
         }
-        Err(LOST.to_owned())
+        None
     }
 }
 
 impl Source for Service {
     fn ask(&mut self, ask: FileAsk) -> FileReply {
-        self.answer(ask).unwrap_or_else(FileReply::NoAnswer)
+        self.answer(ask).unwrap_or(FileReply::NoAnswer)
     }
 }
 
-/// Why a file is not copied.
+/// How a copy failed.
 #[derive(Debug, PartialEq, Eq)]
 enum Failed {
     Cancelled,
-    /// For the user.
-    Why(String),
-}
-
-fn why(text: &str) -> Failed {
-    Failed::Why(text.to_owned())
+    Why(Why),
+    /// The other computer answers no more: what is left of its folder is
+    /// not asked for either.
+    Gone(Why),
 }
 
 struct Copier<'a> {
+    queue: &'a Queue,
+    /// How many files were begun.
+    begun: Cell<usize>,
     unfinished_files: UnfinishedFiles,
     cancel: &'a AtomicBool,
     show: &'a dyn Fn(&Progress),
+    tell: &'a dyn Fn(News),
     patience: Duration,
     pause: Duration,
     free: fn(&Path) -> io::Result<u64>,
@@ -301,35 +430,163 @@ impl Drop for Unfinished<'_> {
 }
 
 impl Copier<'_> {
-    /// Copies the files one after another. One that fails does not stop the
-    /// others.
-    fn run<S: Source>(&self, items: &[Item], goal: &Goal, source: impl Fn(&Item) -> S) -> Outcome {
-        let mut outcome = Outcome::default();
-        for (i, item) in items.iter().enumerate() {
-            let progress = Progress {
-                name: item.name.clone(),
-                number: i + 1,
-                of: items.len(),
-                ..Progress::default()
-            };
-            (self.show)(&progress);
-            let copied = match (item.refused, goal) {
-                (Some(refused), _) => Err(why(refused)),
-                (None, Goal::Folder(folder)) => {
-                    self.copy(&mut source(item), item, folder, false, progress)
+    /// Copies what is in the queue, one after another. One that fails does
+    /// not stop the others.
+    fn run<S: Source>(&self, source: impl Fn(&Item) -> S) {
+        // What was given to a folder: asked once, as that computer gave its
+        // rows a moment ago.
+        let at_once = Duration::ZERO;
+        while let Some((item, goal)) = self.queue.next() {
+            let copied = match (item.refused, &goal) {
+                (Some(refused), _) => {
+                    self.begin(&item);
+                    Err(Failed::Why(refused))
                 }
-                (None, Goal::Open(data)) => {
-                    self.copy_to_open(&mut source(item), item, data, progress)
+                (None, Goal::Open(_)) if item.folder => {
+                    self.begin(&item);
+                    Err(Failed::Why(Why::NotAvailable))
                 }
+                (None, Goal::Folder(to)) if item.folder => self.copy_folder(&source, &item, to),
+                (None, Goal::Folder(to)) => self
+                    .copy(&mut source(&item), &item, to, false, at_once)
+                    .map(drop),
+                (None, Goal::Open(data)) => self
+                    .copy_to_open(&mut source(&item), &item, data)
+                    .map(|file| (self.tell)(News::Open(file))),
             };
             match copied {
-                Ok(file) if matches!(goal, Goal::Open(_)) => outcome.open = Some(file),
-                Ok(_) => {}
-                Err(Failed::Cancelled) => break,
-                Err(Failed::Why(text)) => outcome.failed.push((item.name.clone(), text)),
+                Ok(()) => {}
+                Err(Failed::Cancelled) => self.queue.end(),
+                Err(Failed::Why(why) | Failed::Gone(why)) => self.failed(&item, why),
             }
         }
-        outcome
+        (self.tell)(News::Over);
+    }
+
+    fn failed(&self, item: &Item, why: Why) {
+        (self.tell)(News::Failed(item.name.clone(), why));
+    }
+
+    /// The next file is this one.
+    fn begin(&self, item: &Item) -> Progress {
+        self.begun.set(self.begun.get() + 1);
+        let progress = Progress {
+            name: item.name.clone(),
+            number: self.begun.get(),
+            ..Progress::default()
+        };
+        self.shown(progress)
+    }
+
+    fn shown(&self, mut progress: Progress) -> Progress {
+        progress.of = self.queue.lock().total;
+        (self.show)(&progress);
+        progress
+    }
+
+    /// Copies a folder with everything in it. What fails is told, and the
+    /// rest goes on.
+    fn copy_folder<S: Source>(
+        &self,
+        source: &impl Fn(&Item) -> S,
+        item: &Item,
+        to: &Path,
+    ) -> Result<(), Failed> {
+        self.begin(item);
+        // Not one inside the other: how deep they go is up to that computer.
+        let mut folders = vec![(item.clone(), to.to_owned())];
+        let mut first = true;
+        while let Some((folder, to)) = folders.pop() {
+            match self.copy_files(source, &folder, &to, first, &mut folders) {
+                Err(Failed::Why(why)) if !first => self.failed(&folder, why),
+                copied => copied?,
+            }
+            first = false;
+        }
+        Ok(())
+    }
+
+    /// Makes the folder in `to` and copies its files into it; its folders
+    /// are added to `folders`. `first`: the folder the user copies.
+    fn copy_files<S: Source>(
+        &self,
+        source: &impl Fn(&Item) -> S,
+        folder: &Item,
+        to: &Path,
+        first: bool,
+        folders: &mut Vec<(Item, PathBuf)>,
+    ) -> Result<(), Failed> {
+        let mut made = None;
+        let mut after = String::new();
+        loop {
+            let patience = if first && made.is_none() {
+                Duration::ZERO
+            } else {
+                self.patience
+            };
+            let (entries, more) = match self.list(&mut source(folder), folder, after, patience) {
+                // The folders named by now are copied all the same.
+                Err(Failed::Why(why)) if made.is_some() => {
+                    self.failed(folder, why);
+                    return Ok(());
+                }
+                listed => listed?,
+            };
+            let to = match &made {
+                Some(made) => made,
+                None => {
+                    if first {
+                        // It is no file itself.
+                        self.begun.set(self.begun.get() - 1);
+                        self.queue.lock().total -= 1;
+                    }
+                    let name = names::safe_name(&folder.name);
+                    made.insert(make_folder(to, &name).map_err(|e| not_written(&e))?)
+                }
+            };
+            let files = entries.iter().filter(|e| !e.folder).count();
+            self.queue.lock().total += files;
+            for entry in &entries {
+                self.go_on()?;
+                let child = folder.child(entry);
+                if let Some(why) = child.refused {
+                    if !child.folder {
+                        self.begin(&child);
+                    }
+                    self.failed(&child, why);
+                } else if child.folder {
+                    folders.push((child, to.clone()));
+                } else {
+                    match self.copy(&mut source(&child), &child, to, false, self.patience) {
+                        Err(Failed::Why(why)) => self.failed(&child, why),
+                        copied => drop(copied?),
+                    }
+                }
+            }
+            match entries.into_iter().next_back() {
+                Some(last) if more => after = last.name,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// A part of what is in the folder, and whether there is more.
+    fn list(
+        &self,
+        source: &mut dyn Source,
+        folder: &Item,
+        after: String,
+        patience: Duration,
+    ) -> Result<(Vec<FileEntry>, bool), Failed> {
+        self.asker(patience).list(source, folder, after)
+    }
+
+    fn asker(&self, patience: Duration) -> Asker<'_> {
+        Asker {
+            cancel: self.cancel,
+            patience,
+            pause: self.pause,
+        }
     }
 
     /// Copies the file into a folder made for it.
@@ -338,15 +595,14 @@ impl Copier<'_> {
         source: &mut dyn Source,
         item: &Item,
         data: &Path,
-        progress: Progress,
     ) -> Result<PathBuf, Failed> {
         if names::is_program(&item.name) {
-            return Err(why(PROGRAM));
+            self.begin(item);
+            return Err(Failed::Why(Why::Program));
         }
-        let opened = data.join(OPENED_FOLDER);
-        let folder = opened.join(format!("{:016x}", random()));
-        fs::create_dir_all(&folder).map_err(|e| not_written(&opened, &e))?;
-        let copied = self.copy(source, item, &folder, true, progress);
+        let folder = data.join(OPENED_FOLDER).join(format!("{:016x}", random()));
+        fs::create_dir_all(&folder).map_err(|e| not_written(&e))?;
+        let copied = self.copy(source, item, &folder, true, Duration::ZERO);
         if copied.is_err() {
             // Empty again: the unfinished file is gone.
             let _ = fs::remove_dir(&folder);
@@ -354,35 +610,28 @@ impl Copier<'_> {
         copied
     }
 
+    /// `patience`: how long that computer is asked for the file when it
+    /// does not answer.
     fn copy(
         &self,
         source: &mut dyn Source,
         item: &Item,
         folder: &Path,
         to_open: bool,
-        mut progress: Progress,
+        patience: Duration,
     ) -> Result<PathBuf, Failed> {
-        let path = item.path.clone();
-        // It gave its rows a moment ago: not asked again and again.
-        let (size, modified) = match self.ask(source, FileAsk::Open { path }, Duration::ZERO)? {
-            FileReply::Opened { size, modified } => (size, modified),
-            _ => return Err(why(DAMAGED)),
-        };
+        let mut progress = self.begin(item);
+        let (size, modified) = self.asker(patience).open(source, item)?;
         // A drive that does not say is written to until it is full.
         if (self.free)(folder).is_ok_and(|free| free < size) {
-            return Err(no_room(folder));
+            return Err(Failed::Why(Why::NoSpace));
         }
         progress.size = size;
-        (self.show)(&progress);
+        progress = self.shown(progress);
 
-        let written = |e: &io::Error| not_written(folder, e);
+        let written = |e: &io::Error| not_written(e);
         let path = folder.join(unfinished_files::name(random()));
-        self.unfinished_files.add(&path).map_err(|e| {
-            Failed::Why(format!(
-                "The file was not copied: the list of copies in your settings folder could not \
-                 be written: {e}. Check the free space on its drive, then try again."
-            ))
-        })?;
+        self.unfinished_files.add(&path).map_err(|e| written(&e))?;
         let unfinished = Unfinished {
             list: &self.unfinished_files,
             path,
@@ -397,9 +646,11 @@ impl Copier<'_> {
         // behind. Some network drives have no locks.
         let _ = file.try_lock();
 
-        let announced = self.take(source, &mut file, folder, &mut progress)?;
+        let announced = self.take(source, &mut file, progress)?;
         file.sync_all().map_err(|e| written(&e))?;
-        self.check(&mut file, folder, size, &announced, to_open)?;
+        self.check(&mut file, size, &announced, to_open)?;
+        #[cfg(windows)]
+        mark_as_foreign(&unfinished.path);
         if let Some(modified) = time(modified.0) {
             let _ = file.set_modified(modified);
         }
@@ -423,25 +674,14 @@ impl Copier<'_> {
         &self,
         source: &mut dyn Source,
         file: &mut File,
-        folder: &Path,
-        progress: &mut Progress,
+        mut progress: Progress,
     ) -> Result<[u8; 32], Failed> {
         loop {
-            let offset = progress.done;
-            let piece = self.ask(source, FileAsk::Piece { offset }, self.patience)?;
-            let FileReply::Piece { bytes, end } = piece else {
-                return Err(why(DAMAGED));
-            };
-            let left = progress.size - offset;
-            // No more than was announced, and the sum with the last of it
-            // only.
-            let last = bytes.len() as u64 == left;
-            if bytes.len() as u64 > left || last != end.is_some() || (bytes.is_empty() && !last) {
-                return Err(why(DAMAGED));
-            }
-            (self.write)(file, &bytes).map_err(|e| not_written(folder, &e))?;
+            let asker = self.asker(self.patience);
+            let (bytes, end) = asker.piece(source, progress.done, progress.size)?;
+            (self.write)(file, &bytes).map_err(|e| not_written(&e))?;
             progress.done += bytes.len() as u64;
-            (self.show)(progress);
+            progress = self.shown(progress);
             if let Some(sum) = end {
                 return Ok(sum);
             }
@@ -453,12 +693,11 @@ impl Copier<'_> {
     fn check(
         &self,
         file: &mut File,
-        folder: &Path,
         size: u64,
         announced: &[u8; 32],
         to_open: bool,
     ) -> Result<(), Failed> {
-        let unread = |e: io::Error| not_written(folder, &e);
+        let unread = |e: io::Error| not_written(&e);
         file.seek(SeekFrom::Start(0)).map_err(unread)?;
         let mut sum = Sha256::new();
         let mut read = 0;
@@ -474,19 +713,34 @@ impl Copier<'_> {
         }
         let sum: [u8; 32] = sum.finalize().into();
         if read != size || sum != *announced {
-            return Err(why(DAMAGED));
+            return Err(Failed::Why(Why::Interrupted));
         }
         if to_open {
             let mut start = Vec::new();
             file.seek(SeekFrom::Start(0)).map_err(unread)?;
             file.take(4).read_to_end(&mut start).map_err(unread)?;
             if names::starts_as_program(&start) {
-                return Err(why(PROGRAM));
+                return Err(Failed::Why(Why::Program));
             }
         }
         Ok(())
     }
 
+    fn go_on(&self) -> Result<(), Failed> {
+        self.asker(Duration::ZERO).go_on()
+    }
+}
+
+/// Asks the other computer until it answers.
+struct Asker<'a> {
+    cancel: &'a AtomicBool,
+    /// How long one that does not answer is asked again.
+    patience: Duration,
+    /// Between two of those questions.
+    pause: Duration,
+}
+
+impl Asker<'_> {
     fn go_on(&self) -> Result<(), Failed> {
         if self.cancel.load(Ordering::SeqCst) {
             Err(Failed::Cancelled)
@@ -495,29 +749,103 @@ impl Copier<'_> {
         }
     }
 
-    /// The other computer's answer; one that does not answer is asked again
-    /// for as long as `patience`.
-    fn ask(
+    /// The size and the date of the file whose pieces come next.
+    fn open(&self, source: &mut dyn Source, file: &Item) -> Result<(u64, Timestamp), Failed> {
+        let path = file.path.clone();
+        match self.ask(source, FileAsk::Open { path }, Why::NotAvailable)? {
+            FileReply::Opened { size, modified } => Ok((size, modified)),
+            _ => Err(Failed::Why(Why::Interrupted)),
+        }
+    }
+
+    /// The bytes from `offset` on of a file of `size`; with the last ones
+    /// its sum.
+    fn piece(
         &self,
         source: &mut dyn Source,
-        ask: FileAsk,
-        patience: Duration,
-    ) -> Result<FileReply, Failed> {
-        let start = Instant::now();
+        offset: u64,
+        size: u64,
+    ) -> Result<(Vec<u8>, Option<[u8; 32]>), Failed> {
+        let piece = self.ask(source, FileAsk::Piece { offset }, Why::Interrupted)?;
+        if let FileReply::Piece { bytes, end } = piece {
+            let (left, count) = (size - offset, bytes.len() as u64);
+            // No more than was announced, and the sum with the last of it
+            // only.
+            let last = count == left;
+            if count <= left && last == end.is_some() && (count > 0 || last) {
+                return Ok((bytes, end));
+            }
+        }
+        Err(Failed::Why(Why::Interrupted))
+    }
+
+    /// A part of what is in the folder, and whether there is more.
+    fn list(
+        &self,
+        source: &mut dyn Source,
+        folder: &Item,
+        after: String,
+    ) -> Result<(Vec<FileEntry>, bool), Failed> {
+        let ask = FileAsk::List {
+            path: folder.path.clone(),
+            after: after.clone(),
+        };
+        match self.ask(source, ask, Why::NotAvailable)? {
+            // Each part goes on behind the last: more without a step on
+            // would never end.
+            FileReply::Listed { entries, more }
+                if entries.is_sorted_by(|a, b| a.name <= b.name)
+                    && entries.first().map_or(!more, |first| first.name > after) =>
+            {
+                Ok((entries, more))
+            }
+            _ => Err(Failed::Why(Why::Interrupted)),
+        }
+    }
+
+    /// The other computer's answer; one that does not answer for as long as
+    /// `patience` is `gone`. While it lets the file wait for its turn, it is
+    /// asked without end.
+    fn ask(&self, source: &mut dyn Source, ask: FileAsk, gone: Why) -> Result<FileReply, Failed> {
+        let (mut answered, mut patience) = (Instant::now(), self.patience);
         loop {
             self.go_on()?;
             let reply = source.ask(ask.clone());
             self.go_on()?;
             match reply {
-                FileReply::Refused(text) => return Err(Failed::Why(text)),
-                FileReply::NoAnswer(text) if start.elapsed() >= patience => {
-                    return Err(Failed::Why(text));
+                FileReply::Refused(refusal) => return Err(Failed::Why(refusal.into())),
+                FileReply::NoAnswer if answered.elapsed() >= patience => {
+                    return Err(Failed::Gone(gone));
                 }
-                FileReply::NoAnswer(_) => thread::sleep(self.pause),
+                FileReply::NoAnswer => {}
+                // It is there: worth waiting for from now on.
+                FileReply::Wait => (answered, patience) = (Instant::now(), PATIENCE),
                 reply => return Ok(reply),
             }
+            thread::sleep(self.pause);
         }
     }
+}
+
+/// Windows warns before it runs a file of another computer, and Office
+/// opens it protected. A drive that keeps no such marks has none.
+#[cfg(windows)]
+fn mark_as_foreign(file: &Path) {
+    let mut mark = file.as_os_str().to_owned();
+    mark.push(":Zone.Identifier");
+    let _ = fs::write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+/// Makes the folder under its name, or the next one that is free.
+fn make_folder(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    for n in 1.. {
+        let folder = parent.join(names::numbered(name, n));
+        match fs::create_dir(&folder) {
+            Err(_) if fs::symlink_metadata(&folder).is_ok() => {}
+            made => return made.map(|()| folder),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 /// Seconds since 1970 as the system's time; `None` for one it does not have.
@@ -530,33 +858,12 @@ fn time(seconds: i64) -> Option<std::time::SystemTime> {
     }
 }
 
-fn no_room(folder: &Path) -> Failed {
-    Failed::Why(format!(
-        "There is not enough free space for this file in {}. Free some space, then copy it again.",
-        folder.display()
-    ))
-}
-
-/// Why nothing could be written to the folder.
-fn not_written(folder: &Path, e: &io::Error) -> Failed {
-    let folder_name = folder.display();
-    match e.kind() {
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => no_room(folder),
-        io::ErrorKind::NotFound => Failed::Why(format!(
-            "The folder {folder_name} is no longer there. Choose another folder."
-        )),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => Failed::Why(
-            format!("Your account may not write to {folder_name}. Choose another folder."),
-        ),
-        io::ErrorKind::FileTooLarge => Failed::Why(format!(
-            "The drive of {folder_name} does not take files this large. Choose a folder on \
-             another drive."
-        )),
-        _ => Failed::Why(format!(
-            "The file could not be written to {folder_name}: {e}. Check the drive, then copy it \
-             again."
-        )),
-    }
+/// Why nothing could be written.
+fn not_written(e: &io::Error) -> Failed {
+    Failed::Why(match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Why::NoSpace,
+        _ => Why::CannotSave,
+    })
 }
 
 /// Gives the whole file its name, or the next one that is free: a file that

@@ -233,7 +233,7 @@ pub struct Model {
     view_owner: Option<usize>,
     /// Column widths for the window to take: those kept by a saved search
     /// just typed.
-    columns_out: Option<[f32; 4]>,
+    columns_out: Option<crate::columns::Widths>,
 }
 
 impl Default for Model {
@@ -703,14 +703,14 @@ impl Model {
 
     /// The column widths changed (a drag ended): kept for the first saved
     /// search in the box when it keeps its columns.
-    pub fn remember_columns(&mut self, widths: [f32; 4]) {
+    pub fn remember_columns(&mut self, widths: crate::columns::Widths) {
         if self.saved.remember_columns(&self.text, widths) {
             self.saved_changed = true;
         }
     }
 
     /// Column widths kept by a saved search just typed, for the window.
-    pub fn take_columns(&mut self) -> Option<[f32; 4]> {
+    pub fn take_columns(&mut self) -> Option<crate::columns::Widths> {
         self.columns_out.take()
     }
 
@@ -1081,8 +1081,8 @@ impl Model {
         }
     }
 
-    /// Settings > Network > "Paired computers, at most" and "Results from
-    /// each computer".
+    /// Settings > Network > "Maximum paired computers" and "Maximum results
+    /// per computer".
     pub fn set_peer_limits(&mut self, machines: u32, rows: u32) {
         self.clear_messages();
         let id = self.id();
@@ -1106,7 +1106,7 @@ impl Model {
         });
     }
 
-    /// "Allow copying files" next to a paired machine.
+    /// "Allow opening and copying files" next to a paired machine.
     pub fn set_machine_files(&mut self, machine: &str, on: bool) {
         self.clear_messages();
         let id = self.id();
@@ -1842,7 +1842,8 @@ mod tests {
         assert_eq!(m.plugin_parts().len(), 1);
         assert_eq!(m.peers.len(), 2);
         // The count is the other machine's, not the number of rows sent.
-        assert_eq!(m.peers.title(), "Paired computers: 2 of 950 matches");
+        let title = "Paired computers: Showing 2 of 950 matches";
+        assert_eq!(m.peers.title(), title);
         // Each search ends by itself.
         m.on_event(Event::Reply(ServiceReply::AllDone { query: peers }));
         assert!(!m.answered());
@@ -3128,7 +3129,7 @@ mod tests {
         m.search("music: enya");
         m.set_sort(by_size);
         assert!(m.take_saved_changed());
-        m.remember_columns([0.4, 0.3, 0.1, 0.2]);
+        m.remember_columns([0.3, 0.1, 0.2, 0.1, 0.2, 0.1]);
         // Leaving the box keeps what is shown.
         m.search("other");
         assert_eq!(m.sort(), by_size);
@@ -3139,7 +3140,7 @@ mod tests {
         m.search("music:");
         assert_eq!(m.sort(), by_size);
         assert_eq!(sent_query(&m.take_outbox()).sort, by_size);
-        assert_eq!(m.take_columns(), Some([0.4, 0.3, 0.1, 0.2]));
+        assert_eq!(m.take_columns(), Some([0.3, 0.1, 0.2, 0.1, 0.2, 0.1]));
         // Typing more while it stays first applies nothing again.
         m.set_sort(by_name);
         m.search("music: e");

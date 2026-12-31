@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use core_protocol::message::{RequestId, ResultRow, Sort, SortKey};
 
+use crate::columns::ending;
 use crate::format::{count, plural};
 use crate::rows::TallRows;
 use crate::selection::Selection;
@@ -21,11 +22,13 @@ pub enum By {
 }
 
 /// The sort each column stands for; see [`crate::columns::PEER_HEADINGS`].
-pub const KEYS: [By; 5] = [
+pub const KEYS: [By; 7] = [
     By::Rows(SortKey::Name),
+    By::Rows(SortKey::Extension),
     By::Rows(SortKey::Folder),
     By::Rows(SortKey::Size),
     By::Rows(SortKey::Modified),
+    By::Rows(SortKey::Created),
     By::Computer,
 ];
 
@@ -114,13 +117,9 @@ impl PeerTable {
     pub fn title(&self) -> String {
         let shown = self.order.len() as u64;
         let found: u64 = self.parts.iter().map(|p| p.total).sum();
-        if found > shown {
-            let found = plural(found, "match", "matches");
-            format!("Paired computers: {} of {found}", count(shown))
-        } else {
-            let shown = plural(shown, "match", "matches");
-            format!("Paired computers: {shown}")
-        }
+        // A computer that says fewer than it sent is not believed.
+        let found = plural(found.max(shown), "match", "matches");
+        format!("Paired computers: Showing {} of {found}", count(shown))
     }
 
     pub fn by(&self) -> By {
@@ -282,6 +281,10 @@ impl PeerTable {
                     SortKey::Folder => a.folder.cmp(&b.folder),
                     SortKey::Size => a.row.size.cmp(&b.row.size),
                     SortKey::Modified => a.row.modified.cmp(&b.row.modified),
+                    SortKey::Created => a.row.created.cmp(&b.row.created),
+                    SortKey::Extension => {
+                        ending(&a.name, a.row.is_dir).cmp(ending(&b.name, b.row.is_dir))
+                    }
                     _ => a.name.cmp(&b.name),
                 };
                 turned(by_key)
@@ -341,7 +344,7 @@ mod tests {
         let t = two();
         // The computers' first rows, then their second ones.
         assert_eq!(shown(&t), ["Desk:c", "nas:b", "Desk:A", "nas:d"]);
-        assert_eq!(t.title(), "Paired computers: 4 of 92 matches");
+        assert_eq!(t.title(), "Paired computers: Showing 4 of 92 matches");
     }
 
     #[test]
@@ -350,19 +353,49 @@ mod tests {
         assert!(t.set_sort(KEYS[0], false));
         assert_eq!(t.asks().key, SortKey::Name);
         assert_eq!(shown(&t), ["Desk:A", "nas:b", "Desk:c", "nas:d"]);
-        assert!(t.set_sort(KEYS[2], true));
+        assert!(t.set_sort(KEYS[3], true));
         assert_eq!(shown(&t), ["Desk:c", "nas:b", "Desk:A", "nas:d"]);
-        assert!(t.set_sort(KEYS[3], false));
+        assert!(t.set_sort(KEYS[4], false));
         assert_eq!(shown(&t), ["Desk:c", "nas:b", "Desk:A", "nas:d"]);
 
-        assert!(!t.set_sort(KEYS[4], false));
+        assert!(!t.set_sort(KEYS[6], false));
         assert_eq!(shown(&t), ["Desk:c", "Desk:A", "nas:b", "nas:d"]);
-        assert!(!t.set_sort(KEYS[4], true));
+        assert!(!t.set_sort(KEYS[6], true));
         assert_eq!(shown(&t), ["nas:b", "nas:d", "Desk:c", "Desk:A"]);
         // The next search gives each computer's first rows in the order
         // asked for last.
         assert_eq!(t.asks().key, SortKey::Modified);
-        assert!(!t.set_sort(KEYS[3], false), "in that order already");
+        assert!(!t.set_sort(KEYS[4], false), "in that order already");
+    }
+
+    #[test]
+    fn types_and_creation_dates_are_sorted_across_the_computers() {
+        let made = |name: &str, created: i64, is_dir: bool| ResultRow {
+            created: Timestamp(created),
+            is_dir,
+            ..row(name, 1)
+        };
+        let mut t = PeerTable::default();
+        t.begin(Some(1));
+        t.answer(
+            "a".into(),
+            2,
+            vec![made("x.txt", 3, false), made("y.PDF", 1, false)],
+        );
+        t.answer(
+            "b".into(),
+            2,
+            vec![made("z.pdf", 2, false), made("old.zip", 4, true)],
+        );
+        t.end();
+        t.settle();
+        // Folders first, as the computers themselves sort them.
+        t.set_sort(KEYS[1], false);
+        assert_eq!(shown(&t), ["b:old.zip", "a:y.PDF", "b:z.pdf", "a:x.txt"]);
+        t.set_sort(KEYS[5], false);
+        assert_eq!(shown(&t), ["a:y.PDF", "b:z.pdf", "a:x.txt", "b:old.zip"]);
+        t.set_sort(KEYS[5], true);
+        assert_eq!(shown(&t), ["b:old.zip", "a:x.txt", "b:z.pdf", "a:y.PDF"]);
     }
 
     #[test]
@@ -374,7 +407,7 @@ mod tests {
         t.answer("nas".into(), 0, Vec::new());
         t.settle();
         assert_eq!(shown(&t), ["Desk:c", "Desk:A"]);
-        assert_eq!(t.title(), "Paired computers: 2 matches");
+        assert_eq!(t.title(), "Paired computers: Showing 2 of 2 matches");
         t.end();
         t.settle();
         assert!(t.is_empty());

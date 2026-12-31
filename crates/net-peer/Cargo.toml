@@ -18,5 +18,8 @@ curve25519-dalek.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

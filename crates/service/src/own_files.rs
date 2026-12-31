@@ -7,9 +7,13 @@ use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use crate::{Shared, sys};
 
-/// Where the window keeps its files on Windows unless the account's folders
-/// were moved: known also for an account that is not signed in.
-const WINDOW_PLACE: &str = r"\AppData\Roaming\CenterSearch\";
+/// Where the window and the service keep their files on Windows unless the
+/// account's folders were moved: known also for an account that is not signed
+/// in, and through a network folder of this computer.
+const PLACES: [&str; 2] = [
+    r"\AppData\Roaming\CenterSearch\",
+    r"\AppData\Local\CenterSearch\",
+];
 
 pub(crate) struct OwnFiles {
     /// Folded, each with a separator at its end.
@@ -45,10 +49,13 @@ impl OwnFiles {
 
     pub fn holds(&self, path: &Path) -> bool {
         let path = plain(path);
-        let place = index_store::fold::fold(WINDOW_PLACE);
+        let in_place = |place: &str| {
+            let place = index_store::fold::fold(place);
+            path.windows(place.len()).any(|part| part == place)
+        };
         self.folders.iter().any(|folder| path.starts_with(folder))
             || self.key_file.iter().flatten().any(|key| *key == path)
-            || (cfg!(windows) && path.windows(place.len()).any(|part| part == place))
+            || (cfg!(windows) && PLACES.into_iter().any(in_place))
     }
 }
 
@@ -107,6 +114,9 @@ mod tests {
         let files = OwnFiles::new(&[], "");
         assert!(files.holds(Path::new(
             r"C:\Users\a\AppData\Roaming\centersearch\history.json"
+        )));
+        assert!(files.holds(Path::new(
+            r"\\pc\Users\a\AppData\Local\CenterSearch\peer.key"
         )));
         assert!(!files.holds(Path::new(r"C:\Users\a\AppData\Roaming\Other\history.json")));
         let share = OwnFiles::new(&[PathBuf::from(r"\\nas\home\CenterSearch")], "");

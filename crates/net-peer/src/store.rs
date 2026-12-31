@@ -18,7 +18,7 @@ pub(crate) struct Peer {
     pub key: Key,
     /// "Include in search".
     pub on: bool,
-    /// "Allow copying files": it may read files of this machine's index.
+    /// "Allow opening and copying files": it may read files of this machine's index.
     pub files: bool,
 }
 

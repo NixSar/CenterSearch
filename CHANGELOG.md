@@ -5,10 +5,13 @@
 - Deleted text and an earlier password or key file no longer stay in the file
   of the stored text: it is cleaned up at once after a new password or after
   deleting everything, and within a week after files are deleted.
-- Paired computers: their results are in one table with size and date, sorted
-  and resized like the local one. A computer that finds nothing is not shown.
-- Paired computers: files can be opened and copied to a folder, from computers
-  that allow it with "Allow copying files" in Settings > Network.
+- Results: the columns Type and Date created, and Ctrl+C to copy the selected
+  files and folders.
+- Paired computers: their results are in one table, sorted and resized like the
+  local one. A computer that finds nothing is not shown.
+- Paired computers: files and folders can be copied with Ctrl+C and Ctrl+V, by
+  dragging, or with "Copy to folder…", and files opened, from computers that
+  allow it with "Allow opening and copying files" in Settings > Network.
 - Paired computers: how many can be paired and how many results each sends are
   set in Settings > Network.
 - Paired computers need this version on both sides.

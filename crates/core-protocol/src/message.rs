@@ -262,8 +262,8 @@ pub enum TrayRequest {
         /// Set when the file was found by its text.
         search: Option<SearchText>,
     },
-    /// Settings > Network > "Paired computers, at most" ([`PEERS_MOST`])
-    /// and "Results from each computer" ([`PEER_ROWS`]).
+    /// Settings > Network > "Maximum paired computers" ([`PEERS_MOST`])
+    /// and "Maximum results per computer" ([`PEER_ROWS`]).
     SetPeerLimits {
         id: RequestId,
         machines: u32,
@@ -274,7 +274,7 @@ pub enum TrayRequest {
     /// that answers ([`Source::Peer`]) and [`ServiceReply::AllDone`]. A
     /// newer one takes its place.
     AskPeers(Query),
-    /// Settings > Network > a paired computer's "Allow copying files".
+    /// Settings > Network > a paired computer's "Allow opening and copying files".
     SetMachineFiles {
         id: RequestId,
         machine: String,
@@ -639,9 +639,9 @@ pub struct Status {
 pub struct PeersStatus {
     /// "Share search with paired computers".
     pub on: bool,
-    /// "Paired computers, at most" ([`PEERS_MOST`]).
+    /// "Maximum paired computers" ([`PEERS_MOST`]).
     pub most: u32,
-    /// "Results from each computer" ([`PEER_ROWS`]).
+    /// "Maximum results per computer" ([`PEER_ROWS`]).
     pub rows: u32,
     /// Why sharing is on and could not be started; empty while it runs.
     pub problem: String,
@@ -701,7 +701,7 @@ pub struct MachineStatus {
     /// The machine took this computer's password or key file for what
     /// its plugins keep: its answers hold files found by their text.
     pub text: bool,
-    /// "Allow copying files": the machine may read files of this one.
+    /// "Allow opening and copying files": the machine may read files of this one.
     pub files: bool,
 }
 
@@ -714,13 +714,13 @@ pub const MAX_MACHINES: usize = 256;
 
 /// The version of the messages two machines exchange. Sent before
 /// anything else; a machine of another version is not answered.
-pub const PEER_PROTOCOL_VERSION: u8 = 9;
+pub const PEER_PROTOCOL_VERSION: u8 = 10;
 /// Rows one machine gives for one search, at most.
 pub const MAX_PEER_ROWS: u32 = 1000;
-/// Settings > Network > "Paired computers, at most".
+/// Settings > Network > "Maximum paired computers".
 pub const PEERS_MOST: std::ops::RangeInclusive<u32> = 1..=32;
 pub const PEERS_MOST_DEFAULT: u32 = 10;
-/// Settings > Network > "Results from each computer".
+/// Settings > Network > "Maximum results per computer".
 pub const PEER_ROWS: std::ops::RangeInclusive<u32> = 10..=MAX_PEER_ROWS;
 pub const PEER_ROWS_DEFAULT: u32 = 50;
 /// A machine's search: the text with its saved searches and filters.
@@ -773,8 +773,8 @@ pub enum PeerRequest {
         part: Option<u32>,
         search: Option<SearchText>,
     },
-    /// Reads a file for a copy. A machine has one copy at a time: opening
-    /// a file ends the one before. Answered with [`PeerReply::File`].
+    /// Reads a file for a copy, or lists a folder. Answered with
+    /// [`PeerReply::File`].
     File {
         id: RequestId,
         copy: u64,
@@ -800,6 +800,38 @@ pub enum FileAsk {
     Piece { offset: u64 },
     /// Answered with [`FileReply::Closed`].
     Close,
+    /// What is in a folder, in the order of the names, from the one after
+    /// `after` on; empty: from the first. Answered with
+    /// [`FileReply::Listed`].
+    List { path: String, after: String },
+}
+
+/// Files and folders in one [`FileReply::Listed`], at most.
+pub const MAX_LISTED: usize = 1000;
+
+/// A file or folder in a folder of a paired machine.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    pub name: String,
+    pub folder: bool,
+    pub size: u64,
+    pub modified: Timestamp,
+    pub created: Option<Timestamp>,
+}
+
+/// Why a machine does not give a file. The window writes the text.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRefusal {
+    /// "Allow opening and copying files" is off there.
+    NotAllowed,
+    /// It is gone, its drive is not connected, or it may not be read.
+    NotAvailable,
+    /// It is stored only in the cloud.
+    OnlineOnly,
+    /// A program has it for itself.
+    Locked,
+    /// The copy was silent for too long, or the file changed.
+    Interrupted,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -815,11 +847,19 @@ pub enum FileReply {
         end: Option<[u8; 32]>,
     },
     Closed,
-    /// The copy is over: why, for the user.
-    Refused(String),
-    /// From the own service only: the machine did not answer, why, for the
-    /// user. It may be asked again.
-    NoAnswer(String),
+    /// The copy is over.
+    Refused(FileRefusal),
+    /// From the own service only: the machine did not answer. It may be
+    /// asked again.
+    NoAnswer,
+    /// At most [`MAX_LISTED`]; `more`: further ones follow the last.
+    Listed {
+        entries: Vec<FileEntry>,
+        more: bool,
+    },
+    /// As many files as the machine gives at a time are being copied. The
+    /// file is asked for again until it is its turn.
+    Wait,
 }
 
 /// What a key file gives to a key: its hash, 64 bytes. Not shown when a
@@ -857,7 +897,7 @@ pub enum PeerReply {
         /// Files found by their text are among the matches: the asking
         /// machine gave the password or key file.
         text: bool,
-        /// "Allow copying files" is on for the asking machine.
+        /// "Allow opening and copying files" is on for the asking machine.
         files: bool,
     },
     /// Whether what [`PeerRequest::TextKey`] carried opens what this
@@ -1713,7 +1753,7 @@ impl Validate for PeerReply {
             Self::Text { text, .. } => text.validate(),
             Self::Marks { page, .. } => page.validate(),
             Self::File { reply, .. } => match reply {
-                FileReply::NoAnswer(_) => Err(ProtocolError::Invalid("an answer that is none")),
+                FileReply::NoAnswer => Err(ProtocolError::Invalid("an answer that is none")),
                 reply => reply.validate(),
             },
         }
@@ -1725,6 +1765,10 @@ impl Validate for FileAsk {
         match self {
             Self::Open { path } => validate::non_empty_text(path, MAX_PATH, "file"),
             Self::Piece { .. } | Self::Close => Ok(()),
+            Self::List { path, after } => {
+                validate::non_empty_text(path, MAX_PATH, "folder")?;
+                validate::text(after, MAX_NAME, "file name")
+            }
         }
     }
 }
@@ -1732,12 +1776,22 @@ impl Validate for FileAsk {
 impl Validate for FileReply {
     fn validate(&self) -> Result<(), ProtocolError> {
         match self {
-            Self::Opened { .. } | Self::Closed => Ok(()),
+            Self::Opened { .. } | Self::Closed | Self::Refused(_) | Self::NoAnswer | Self::Wait => {
+                Ok(())
+            }
             Self::Piece { bytes, .. } => {
                 validate::count(bytes, MAX_FILE_PIECE, "a piece of a file is too large")
             }
-            Self::Refused(why) | Self::NoAnswer(why) => {
-                validate::non_empty_text(why, MAX_MESSAGE, "reason")
+            Self::Listed { entries, .. } => {
+                validate::count(entries, MAX_LISTED, "too many files in one answer")?;
+                for entry in entries {
+                    let name = entry.name.as_str();
+                    validate::non_empty_text(name, MAX_NAME, "file name")?;
+                    if matches!(name, "." | "..") || name.contains(['/', '\0']) {
+                        return Err(ProtocolError::Invalid("file name"));
+                    }
+                }
+                Ok(())
             }
         }
     }

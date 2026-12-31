@@ -90,10 +90,10 @@ pub struct Settings {
     /// The port paired machines are listened for on; absent or taken: the
     /// first free one from 47470 on, which is kept here.
     pub peer_port: Option<u16>,
-    /// "Paired computers, at most"; absent: 10. Read with
+    /// "Maximum paired computers"; absent: 10. Read with
     /// `peers::Limits`, as the next one.
     pub peers_max: Option<u32>,
-    /// "Results from each computer"; absent: 50.
+    /// "Maximum results per computer"; absent: 50.
     pub peer_rows: Option<u32>,
     /// Per drive, by `<serial>-<size>`.
     pub drives: BTreeMap<String, DriveSettings>,

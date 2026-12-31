@@ -19,7 +19,7 @@
 //! code                      shows a pairing code
 //! pair <computer>           pairs with it; the code on the input
 //! limits <most> <rows>      the two numbers of Settings > Network
-//! allow <computer> on|off   "Allow copying files"
+//! allow <computer> on|off   "Allow opening and copying files"
 //! copy <computer> <name> <folder> [<MB>]
 //!                           copies the file as the window does; cancelled
 //!                           once so many MB are there
@@ -34,7 +34,7 @@ use centersearch_tests::ocr_flow::{self, Client};
 use core_protocol::images::{Password, Protection};
 use core_protocol::message::{ShareSignIn, SourceState, TrayRequest};
 use ui_tray::copying::unfinished_files::UnfinishedFiles;
-use ui_tray::copying::{Copying, Goal, Item};
+use ui_tray::copying::{Copying, Goal, Item, News};
 
 const READ: Duration = Duration::from_secs(300);
 const NOTICED: Duration = Duration::from_secs(90);
@@ -109,13 +109,17 @@ fn copy(
         .ok_or("that computer does not find the file")?;
     let start = Instant::now();
     let list = UnfinishedFiles::of_user().map_err(|e| e.to_string())?;
-    let copying = Copying::start(vec![Item::of(machine, row)], goal, list, || {})
+    let opens = matches!(goal, Goal::Open(_));
+    let copying = Copying::start(vec![Item::of(machine, row)], &goal, list, || {})
         .map_err(|e| e.to_string())?;
     let mut said = 0;
     let (mut done, mut since) = (0, Instant::now());
-    let outcome = loop {
-        if let Some(outcome) = copying.outcome() {
-            break outcome;
+    loop {
+        match copying.news() {
+            Some(News::Failed(name, why)) => println!("{name}: {}", why.text()),
+            Some(News::Open(file)) => println!("would open {}", file.display()),
+            Some(News::Over) => break,
+            None => {}
         }
         let now = copying.progress();
         if now.done != done {
@@ -126,18 +130,12 @@ fn copy(
         }
         if now.done / (256 << 20) > said {
             said = now.done / (256 << 20);
-            println!("{}", ui_tray::copying::line(&now, copying.opens));
+            println!("{}", ui_tray::copying::line(&now, opens));
         }
         if cancel_at.is_some_and(|at| now.done >= at) {
             copying.cancel();
         }
         std::thread::sleep(Duration::from_millis(5));
-    };
-    for (name, why) in &outcome.failed {
-        println!("{name}: {why}");
-    }
-    if let Some(file) = &outcome.open {
-        println!("would open {}", file.display());
     }
     let done = copying.progress().done;
     println!("{done} bytes in {:.1} s", start.elapsed().as_secs_f32());

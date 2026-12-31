@@ -3,32 +3,31 @@
 //! Logs hold counts and reasons: no file names, no machine names.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 use ai_runtime::hand::Refused;
-use core_protocol::message::{FileAsk, FileReply, PeerReply, PeerRequest, Timestamp};
+use core_protocol::message::{
+    FileAsk, FileRefusal, FileReply, MAX_LISTED, PeerReply, PeerRequest, Timestamp,
+};
+use net_peer::listing::{self, names_below};
 use net_peer::sending::{NotGiven, Sending};
 use net_peer::{Caller, Key};
 
+use crate::own_files::{self, OwnFiles};
 use crate::previews::{self, NotOpened};
-use crate::requests::Stop;
-use crate::{Shared, peers};
+use crate::refusals::Refusals;
+use crate::requests::{self, Stop};
+use crate::{Shared, sys};
 
-const NOT_ALLOWED: &str = "That computer does not allow copying files. Turn on \"Allow copying \
-     files\" for this computer in Settings > Network there.";
-const NOT_INDEXED: &str = "The file is not in the index of that computer, or its drive is not \
-     connected there. Search again.";
-const NOT_OPENED: &str = "That computer could not open the file. Check that its drive is \
-     connected there and that CenterSearch may open it.";
-const NOT_READ: &str = "That computer could not read the file. Check the drive the file is on.";
-const OWN_FILE: &str = "This is one of CenterSearch's own files, which are not copied.";
-const CHANGED: &str = "The file changed while it was copied. Copy it again.";
-const OVER: &str = "The copy was interrupted for too long. Copy the file again.";
-
+/// Files given to one machine at the same time. Further ones wait.
+const AT_A_TIME: usize = 4;
+/// How long a folder of the index that is copied from is taken as still
+/// there.
+const KNOWN: Duration = Duration::from_secs(10);
 /// How long a machine may take for one answer about a copy.
 const ANSWER_LIMIT: Duration = Duration::from_secs(15);
 /// How long it may take to be told that a copy is over.
@@ -46,40 +45,69 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A file being given to a machine.
 struct Given {
-    copy: u64,
     touched: Instant,
     sending: Arc<Mutex<Sending>>,
 }
 
-/// The files being given, one to each machine.
+/// The files being given, by the machine and its number for the copy.
 #[derive(Default)]
 struct Files {
-    given: HashMap<Key, Given>,
+    given: HashMap<(Key, u64), Given>,
     /// A thread closes the silent ones; it ends with the last one.
     watched: bool,
 }
 
-#[derive(Default)]
+impl Files {
+    /// Whether the machine may begin the copy: one that is begun anew has
+    /// its place already.
+    fn has_room(&self, key: &Key, copy: u64) -> bool {
+        let others = self.given.keys().filter(|(k, c)| k == key && *c != copy);
+        others.count() < AT_A_TIME
+    }
+}
+
+/// A folder of the index that is copied from.
+struct Place {
+    top: String,
+    root: String,
+    seen: Instant,
+}
+
 pub(crate) struct Copies {
     files: Mutex<Files>,
+    places: Mutex<Vec<Place>>,
+    refusals: Mutex<Refusals>,
+}
+
+impl Default for Copies {
+    fn default() -> Self {
+        Self {
+            files: Mutex::default(),
+            places: Mutex::default(),
+            refusals: Mutex::new(Refusals::of("copies")),
+        }
+    }
 }
 
 impl Copies {
     /// Ends what is given to the machine with `key`.
     pub fn end_for(&self, key: &Key) {
-        lock(&self.files).given.remove(key);
+        lock(&self.files).given.retain(|(k, _), _| k != key);
     }
 
     pub fn end_all(&self) {
         lock(&self.files).given.clear();
     }
 
-    fn begin(&self, shared: &Shared, key: Key, copy: u64, sending: Sending) {
+    /// Whether there was room for the copy; without it nothing is begun.
+    fn begin(&self, shared: &Shared, key: Key, copy: u64, sending: Sending) -> bool {
         let mut files = lock(&self.files);
+        if !files.has_room(&key, copy) {
+            return false;
+        }
         files.given.insert(
-            key,
+            (key, copy),
             Given {
-                copy,
                 touched: Instant::now(),
                 sending: Arc::new(Mutex::new(sending)),
             },
@@ -91,20 +119,18 @@ impl Copies {
                 .spawn(move || close_silent(&shared));
             files.watched = watch.is_ok();
         }
+        true
     }
 
     fn at(&self, key: &Key, copy: u64) -> Option<Arc<Mutex<Sending>>> {
         let mut files = lock(&self.files);
-        let given = files.given.get_mut(key).filter(|g| g.copy == copy)?;
+        let given = files.given.get_mut(&(*key, copy))?;
         given.touched = Instant::now();
         Some(given.sending.clone())
     }
 
     fn end(&self, key: &Key, copy: u64) {
-        let mut files = lock(&self.files);
-        if files.given.get(key).is_some_and(|g| g.copy == copy) {
-            files.given.remove(key);
-        }
+        lock(&self.files).given.remove(&(*key, copy));
     }
 
     /// Closes the files silent for longer than `silence`; whether any is
@@ -115,6 +141,52 @@ impl Copies {
         files.watched = !files.given.is_empty();
         files.watched
     }
+
+    /// The top folder of the drive or folder worked on that `path` is in,
+    /// when it may be copied: a file of the index, a folder of the index, or
+    /// anything in such a folder.
+    fn root_for(&self, shared: &Shared, path: &str, is_folder: bool) -> Option<String> {
+        {
+            let mut places = lock(&self.places);
+            places.retain(|p| p.seen.elapsed() < KNOWN);
+            let holds = |p: &&Place| p.top == path || names_below(&p.top, path).is_some();
+            if let Some(place) = places.iter().find(holds) {
+                return Some(place.root.clone());
+            }
+        }
+        let online = requests::online(shared);
+        // The longest first: a drive mounted below another one, and indexed
+        // too, is the one its files are on.
+        let mut volumes = shared.index.volumes();
+        volumes.sort_by_key(|v| std::cmp::Reverse(v.root.len()));
+        for v in volumes {
+            if online.as_ref().is_some_and(|all| !all.contains(&v.id)) {
+                continue;
+            }
+            let Some(top) = top_folder(&v.root, path, is_folder) else {
+                continue;
+            };
+            let Some(root) = previews::root_of(shared, &top, true) else {
+                continue;
+            };
+            lock(&self.places).push(Place {
+                top,
+                root: root.clone(),
+                seen: Instant::now(),
+            });
+            return Some(root);
+        }
+        if is_folder {
+            return None;
+        }
+        previews::root_of(shared, path, false)
+    }
+}
+
+/// The folder directly in `root` that `path` is or is in, if any.
+fn top_folder(root: &str, path: &str, is_folder: bool) -> Option<String> {
+    let names = names_below(root, path)?;
+    (is_folder || names.len() > 1).then(|| requests::path_of(root, names[0]))
 }
 
 fn close_silent(shared: &Weak<Shared>) {
@@ -129,80 +201,128 @@ fn close_silent(shared: &Weak<Shared>) {
     }
 }
 
-/// Why a file is not opened for a copy, as the other machine's user reads
-/// it.
-fn not_opened(why: NotOpened) -> &'static str {
-    match why {
-        NotOpened::Own => OWN_FILE,
-        NotOpened::NotIndexed => NOT_INDEXED,
-        NotOpened::Refused(refused) => match refused {
-            Refused::Link => "The file is reached through a link, which is not followed.",
-            Refused::OnlineOnly => {
-                "The file is only online on that computer. Open it there to download it, then \
-                 copy it."
-            }
-            Refused::NotAFile => "Only files are copied, not folders.",
-            Refused::Gone => "The file is no longer there.",
-            Refused::NoAccess => "CenterSearch on that computer has no access to this file.",
-            Refused::InUse => {
-                "The file is in use by a program on that computer. Close it there, then copy \
-                 the file again."
-            }
-            _ => NOT_OPENED,
-        },
+/// Why something is not given, as the other machine is told.
+fn told(refused: Refused) -> FileRefusal {
+    match refused {
+        Refused::OnlineOnly => FileRefusal::OnlineOnly,
+        Refused::InUse => FileRefusal::Locked,
+        _ => FileRefusal::NotAvailable,
     }
+}
+
+fn told_of(error: &io::Error) -> FileRefusal {
+    told(Refused::of(error))
+}
+
+/// A refusal as the log says it.
+fn reason(why: FileRefusal) -> &'static str {
+    match why {
+        FileRefusal::NotAllowed => "not allowed",
+        FileRefusal::NotAvailable => "not available",
+        FileRefusal::OnlineOnly => "stored only in the cloud",
+        FileRefusal::Locked => "locked by a program",
+        FileRefusal::Interrupted => "interrupted",
+    }
+}
+
+fn open(shared: &Shared, path: &str) -> Result<Sending, FileRefusal> {
+    let root = shared.copies.root_for(shared, path, false);
+    let root = root.ok_or(FileRefusal::NotAvailable)?;
+    let opened = previews::open_in(shared, path, root.clone()).map_err(|why| match why {
+        NotOpened::Refused(refused) => told(refused),
+        NotOpened::Own | NotOpened::NotIndexed => FileRefusal::NotAvailable,
+    })?;
+    if !listing::is_on(&root, &opened.file) {
+        return Err(FileRefusal::NotAvailable);
+    }
+    Sending::begin(opened.file).map_err(|e| told_of(&e))
+}
+
+/// Whether the folder is one of CenterSearch's own, or in one.
+fn is_own_folder(own: &OwnFiles, folder: &Path) -> bool {
+    // What is in such a folder is known by the separator.
+    let mut inside = folder.as_os_str().to_owned();
+    if !folder.to_string_lossy().ends_with(MAIN_SEPARATOR) {
+        inside.push(MAIN_SEPARATOR_STR);
+    }
+    own.holds(Path::new(&inside))
+}
+
+/// Part of what is in a folder, without CenterSearch's own files.
+fn list(shared: &Shared, path: &str, after: &str) -> Result<FileReply, FileRefusal> {
+    let own = own_files::of(shared);
+    if is_own_folder(&own, Path::new(path)) {
+        return Err(FileRefusal::NotAvailable);
+    }
+    let root = shared.copies.root_for(shared, path, true);
+    let root = root.ok_or(FileRefusal::NotAvailable)?;
+    let listed = listing::list(&root, path, after, MAX_LISTED).map_err(|e| told_of(&e))?;
+    // By another path, such as one with a drive letter of its own.
+    let real = sys::real_path(&listed.folder).map_err(|e| told_of(&e))?;
+    if is_own_folder(&own, &real) {
+        return Err(FileRefusal::NotAvailable);
+    }
+    let mut entries = listed.entries;
+    entries.retain(|e| {
+        let is_own = |at: PathBuf| own.holds(&at) || (e.folder && is_own_folder(&own, &at));
+        !is_own(Path::new(path).join(&e.name)) && !is_own(real.join(&e.name))
+    });
+    Ok(FileReply::Listed {
+        entries,
+        more: listed.more,
+    })
 }
 
 /// Answers a paired machine about a copy of this machine's file. Whether it
 /// may copy is looked at every time.
 pub(crate) fn answer(shared: &Shared, caller: &Caller, copy: u64, ask: &FileAsk) -> FileReply {
-    let refused = |why: &str| {
-        shared.copies.end(&caller.key, copy);
-        shared.log.info(format!("a copy was refused: {why}"));
-        FileReply::Refused(why.to_owned())
-    };
+    let copies = &shared.copies;
     if matches!(ask, FileAsk::Close) {
-        shared.copies.end(&caller.key, copy);
+        copies.end(&caller.key, copy);
         return FileReply::Closed;
     }
-    if !caller.may_copy() {
-        return refused(NOT_ALLOWED);
-    }
-    let reply = match ask {
+    let reply = if caller.may_copy() {
+        give(shared, &caller.key, copy, ask)
+    } else {
+        Err(FileRefusal::NotAllowed)
+    };
+    let refused = match reply {
+        // Turned off while the file was read.
+        Ok(_) if !caller.may_copy() => FileRefusal::NotAllowed,
+        Ok(reply) => return reply,
+        Err(why) => why,
+    };
+    copies.end(&caller.key, copy);
+    lock(&copies.refusals).note(shared, reason(refused));
+    FileReply::Refused(refused)
+}
+
+fn give(shared: &Shared, key: &Key, copy: u64, ask: &FileAsk) -> Result<FileReply, FileRefusal> {
+    let copies = &shared.copies;
+    match ask {
         FileAsk::Open { path } => {
-            let opened = match previews::open_indexed(shared, path) {
-                Ok(opened) => opened,
-                Err(why) => return refused(not_opened(why)),
-            };
-            let Ok(sending) = Sending::begin(opened.file) else {
-                return refused(NOT_READ);
-            };
+            if !lock(&copies.files).has_room(key, copy) {
+                return Ok(FileReply::Wait);
+            }
+            let sending = open(shared, path)?;
             let reply = FileReply::Opened {
                 size: sending.size(),
                 modified: Timestamp(sending.modified()),
             };
-            shared.copies.begin(shared, caller.key, copy, sending);
-            reply
+            let begun = copies.begin(shared, *key, copy, sending);
+            Ok(if begun { reply } else { FileReply::Wait })
         }
         FileAsk::Piece { offset } => {
-            let Some(sending) = shared.copies.at(&caller.key, copy) else {
-                return refused(OVER);
-            };
+            let sending = copies.at(key, copy).ok_or(FileRefusal::Interrupted)?;
             let piece = lock(&sending).piece(*offset);
             match piece {
-                Ok((bytes, end)) => FileReply::Piece { bytes, end },
-                Err(NotGiven::Changed) => return refused(CHANGED),
-                Err(NotGiven::OutOfOrder) => return refused(OVER),
-                Err(NotGiven::Unreadable(_)) => return refused(NOT_READ),
+                Ok((bytes, end)) => Ok(FileReply::Piece { bytes, end }),
+                Err(NotGiven::Changed | NotGiven::OutOfOrder) => Err(FileRefusal::Interrupted),
+                Err(NotGiven::Unreadable(e)) => Err(told_of(&e)),
             }
         }
-        FileAsk::Close => FileReply::Closed,
-    };
-    // Turned off while the file was read.
-    if caller.may_copy() {
-        reply
-    } else {
-        refused(NOT_ALLOWED)
+        FileAsk::List { path, after } => list(shared, path, after),
+        FileAsk::Close => Ok(FileReply::Closed),
     }
 }
 
@@ -238,12 +358,11 @@ fn ask_within(
         .peers
         .with_node(|n| (n.key_of(machine).is_some(), n.ask_job(machine, &req)));
     let job = match job {
-        None => return FileReply::Refused(peers::OFF.into()),
-        Some((false, _)) => return FileReply::Refused(peers::NOT_PAIRED.into()),
-        Some((true, None)) => return FileReply::NoAnswer(peers::NOT_THERE.into()),
+        // Sharing is off, or the machine is no longer paired.
+        None | Some((false, _)) => return FileReply::Refused(FileRefusal::NotAvailable),
+        Some((true, None)) => return FileReply::NoAnswer,
         Some((true, Some(job))) => job,
     };
-    let none = || FileReply::NoAnswer(peers::NO_ANSWER.into());
     let (send, answer) = mpsc::channel();
     let asked = thread::Builder::new()
         .name("copy-ask".into())
@@ -251,13 +370,13 @@ fn ask_within(
             let _ = send.send(job.run(limit));
         });
     if asked.is_err() {
-        return none();
+        return FileReply::NoAnswer;
     }
     loop {
         match answer.recv_timeout(NAP) {
             Ok(Some(PeerReply::File { reply, .. })) => return reply,
             Err(RecvTimeoutError::Timeout) if !stop() => {}
-            _ => return none(),
+            _ => return FileReply::NoAnswer,
         }
     }
 }
@@ -342,6 +461,16 @@ mod tests {
         fs::remove_dir_all(data).unwrap();
     }
 
+    /// Gives the file at `path` to the machine with `key`.
+    fn give_file(copies: &Copies, path: &Path, key: Key, copy: u64) {
+        let sending = Sending::begin(fs::File::open(path).unwrap()).unwrap();
+        let given = Given {
+            touched: Instant::now(),
+            sending: Arc::new(Mutex::new(sending)),
+        };
+        lock(&copies.files).given.insert((key, copy), given);
+    }
+
     #[test]
     fn a_silent_copy_is_closed_and_another_one_is_not_ended_by_an_old_number() {
         let data = folder("silent");
@@ -349,15 +478,7 @@ mod tests {
         fs::write(&path, "text").unwrap();
         let copies = Copies::default();
         let key = [1; 32];
-        let sending = Sending::begin(fs::File::open(&path).unwrap()).unwrap();
-        lock(&copies.files).given.insert(
-            key,
-            Given {
-                copy: 2,
-                touched: Instant::now(),
-                sending: Arc::new(Mutex::new(sending)),
-            },
-        );
+        give_file(&copies, &path, key, 2);
         copies.end(&key, 1);
         assert!(copies.at(&key, 1).is_none());
         assert!(copies.at(&key, 2).is_some());
@@ -365,5 +486,40 @@ mod tests {
         assert!(!copies.sweep(Duration::ZERO));
         assert!(copies.at(&key, 2).is_none());
         fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_machine_is_given_a_few_files_at_a_time() {
+        let data = folder("room");
+        let path = data.join("a");
+        fs::write(&path, "text").unwrap();
+        let copies = Copies::default();
+        let (key, other) = ([1; 32], [2; 32]);
+        let room = |key: &Key, copy| lock(&copies.files).has_room(key, copy);
+        for copy in 0..AT_A_TIME as u64 {
+            assert!(room(&key, copy));
+            give_file(&copies, &path, key, copy);
+        }
+        assert!(!room(&key, 9));
+        assert!(room(&key, 1), "begun anew");
+        assert!(room(&other, 9));
+        copies.end(&key, 0);
+        assert!(room(&key, 9));
+        copies.end_for(&key);
+        assert!(lock(&copies.files).given.is_empty());
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_folder_directly_in_the_root_stands_for_what_is_in_it() {
+        let path = |names: &[&str]| names.join(MAIN_SEPARATOR_STR);
+        let root = path(&["", "data"]);
+        let top = |names: &[&str], is_folder| top_folder(&root, &path(names), is_folder);
+        let photos = Some(path(&["", "data", "photos"]));
+        assert_eq!(top(&["", "data", "photos", "a", "b.jpg"], false), photos);
+        assert_eq!(top(&["", "data", "photos"], true), photos);
+        assert_eq!(top(&["", "data", "b.jpg"], false), None);
+        assert_eq!(top(&["", "data"], true), None);
+        assert_eq!(top(&["", "data", "..", "x"], true), None);
     }
 }

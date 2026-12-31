@@ -1083,8 +1083,20 @@ fn excluded_folders_leave_the_saved_index_at_once() {
 fn excluded_folders_of_a_removed_drive_stay_excluded() {
     let s = Setup::with_drives("excluded-removed", &[214]);
     let root = s.drive_folder("drive");
-    // On the ignore list, so it can be a location beside its drive.
+    // On the ignore list, so it can be a location beside its drive. Linux
+    // has no such folder on a made-up drive: there it is one from the start.
     let own = root.join("node_modules");
+    if cfg!(not(windows)) {
+        let (mut file, _) = SettingsFile::load(&s.folders.settings_file());
+        file.settings.sources.push(Source {
+            volume: 2,
+            drive: key(214),
+            below: "node_modules".into(),
+            place: own.display().to_string(),
+            ..Source::default()
+        });
+        file.save().unwrap();
+    }
     fs::create_dir_all(own.join("x")).unwrap();
     fs::write(own.join("x").join("hidden.txt"), b"1").unwrap();
     fs::write(own.join("shown.txt"), b"1").unwrap();
@@ -1095,8 +1107,10 @@ fn excluded_folders_of_a_removed_drive_stay_excluded() {
         d.is_some_and(|d| d.state == DriveState::Online && d.entries >= ENTRIES)
     });
     let path = own.display().to_string();
-    tray.command(|id| TrayRequest::AddFolder { id, path })
-        .unwrap();
+    if cfg!(windows) {
+        tray.command(|id| TrayRequest::AddFolder { id, path })
+            .unwrap();
+    }
     let start = Instant::now();
     while tray.names("hidden", vec![]).is_empty() {
         assert!(start.elapsed() < WAIT, "the folder is not read");
@@ -2027,9 +2041,16 @@ fn each_drive_has_its_own_ignore_list_and_folders_have_none() {
     let list = wait_all_online(&mut tray, &[6, 8, 2]);
     let lists: Vec<_> = list.iter().map(|x| x.ignore_list).collect();
     assert_eq!(lists, [Some(true), Some(false), None]);
-    assert!(set(&mut tray, folder, true).is_err());
+    // For a folder it changes nothing, on or off.
+    for on in [true, false] {
+        assert_eq!(set(&mut tray, folder, on), Ok(()));
+        let list = wait_all_online(&mut tray, &[6, 8, 2]);
+        assert_eq!(list[2].ignore_list, None);
+    }
     drop(tray);
     svc.stop();
+    let (file, _) = SettingsFile::load(&s.folders.settings_file());
+    assert!(!file.settings.sources[2].index_all);
 }
 
 /// A drive's reader does not go through links: a folder followed through

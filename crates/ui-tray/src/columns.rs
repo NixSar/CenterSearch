@@ -2,23 +2,79 @@
 //! their widths as shares of the row.
 
 use core_protocol::message::{Sort, SortKey};
+use serde::{Deserialize, Deserializer};
 
-pub const HEADINGS: [&str; 4] = ["Name", "Path", "Size", "Date modified"];
+/// The widths of the local results' columns.
+pub type Widths = [f32; 6];
+/// The widths of the paired computers' columns.
+pub type PeerWidths = [f32; 7];
+
+pub const HEADINGS: [&str; 6] = [
+    "Name",
+    "Type",
+    "Path",
+    "Size",
+    "Date modified",
+    "Date created",
+];
+/// The column "Path".
+pub const PATH: usize = 2;
 /// The sort each column stands for.
-pub const KEYS: [SortKey; 4] = [
+pub const KEYS: [SortKey; 6] = [
     SortKey::Name,
+    SortKey::Extension,
     SortKey::Folder,
     SortKey::Size,
     SortKey::Modified,
+    SortKey::Created,
 ];
 /// Widths when nothing is saved.
-pub const DEFAULT: [f32; 4] = [0.32, 0.40, 0.12, 0.16];
+pub const DEFAULT: Widths = [0.27, 0.07, 0.28, 0.08, 0.15, 0.15];
 /// The columns of the paired computers' table; their sorts are
 /// [`crate::peer_table::KEYS`].
-pub const PEER_HEADINGS: [&str; 5] = ["Name", "Path", "Size", "Date modified", "Computer"];
-pub const PEER_DEFAULT: [f32; 5] = [0.28, 0.32, 0.10, 0.15, 0.15];
+pub const PEER_HEADINGS: [&str; 7] = [
+    "Name",
+    "Type",
+    "Path",
+    "Size",
+    "Date modified",
+    "Date created",
+    "Computer",
+];
+pub const PEER_DEFAULT: PeerWidths = [0.23, 0.07, 0.22, 0.08, 0.145, 0.145, 0.11];
 /// The narrowest a column may be dragged.
 pub const MIN: f32 = 0.05;
+
+/// The ending of a file's name; a folder has none.
+pub fn ending(name: &str, is_dir: bool) -> &str {
+    if is_dir {
+        return "";
+    }
+    name.rsplit_once('.').map_or("", |(_, ending)| ending)
+}
+
+/// What the column Type shows.
+pub fn kind(name: &str, is_dir: bool) -> &str {
+    if is_dir {
+        "Folder"
+    } else {
+        ending(name, false)
+    }
+}
+
+/// Saved widths: `None` when they were saved for fewer columns.
+pub fn saved<'de, D: Deserializer<'de>, const N: usize>(
+    d: D,
+) -> Result<Option<[f32; N]>, D::Error> {
+    let widths = Vec::<f32>::deserialize(d)?;
+    if widths.len() < N {
+        return Ok(None);
+    }
+    let count = widths.len();
+    let all = <[f32; N]>::try_from(widths);
+    all.map(Some)
+        .map_err(|_| serde::de::Error::invalid_length(count, &"a width for each column"))
+}
 
 /// The sort after a click on the heading of `key`: the same column again
 /// reverses the order, another column sorts by it from the start.
@@ -100,9 +156,10 @@ mod tests {
 
     #[test]
     fn dragging_an_edge() {
-        let w = resize(DEFAULT, 0, 0.1);
-        assert!((w[0] - 0.42).abs() < 1e-6 && (w[1] - 0.30).abs() < 1e-6);
-        assert_eq!(&w[2..], &DEFAULT[2..]);
+        let w = resize(DEFAULT, 2, 0.02);
+        let moved = |i: usize, by: f32| (w[i] - DEFAULT[i] - by).abs() < 1e-6;
+        assert!(moved(2, 0.02) && moved(3, -0.02));
+        assert!(moved(0, 0.0) && moved(1, 0.0) && moved(4, 0.0) && moved(5, 0.0));
         assert!(valid(&w));
         // No column gets narrower than MIN, whichever way.
         let w = resize(DEFAULT, 2, 1.0);
@@ -111,8 +168,41 @@ mod tests {
         assert!((w[2] - MIN).abs() < 1e-6);
         assert!(valid(&w));
         // No edge after the last column; bad input changes nothing.
-        assert_eq!(resize(DEFAULT, 3, 0.1), DEFAULT);
+        assert_eq!(resize(DEFAULT, 5, 0.1), DEFAULT);
         assert_eq!(resize(DEFAULT, 0, f32::NAN), DEFAULT);
+    }
+
+    #[test]
+    fn the_type_is_the_ending_of_the_name() {
+        for (name, is_dir, kind) in [
+            ("plan.PDF", false, "PDF"),
+            ("a.tar.gz", false, "gz"),
+            ("README", false, ""),
+            ("ends.", false, ""),
+            ("music.old", true, "Folder"),
+        ] {
+            assert_eq!(super::kind(name, is_dir), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn each_column_has_a_heading_a_sort_and_a_width() {
+        let own = [
+            "Name",
+            "Type",
+            "Path",
+            "Size",
+            "Date modified",
+            "Date created",
+        ];
+        assert_eq!(HEADINGS, own);
+        assert_eq!((HEADINGS[PATH], KEYS[PATH]), ("Path", SortKey::Folder));
+        assert_eq!(PEER_HEADINGS[..6], own);
+        assert_eq!(PEER_HEADINGS[6], "Computer");
+        assert_eq!((KEYS[1], KEYS[5]), (SortKey::Extension, SortKey::Created));
+        for (peer, key) in crate::peer_table::KEYS.iter().zip(KEYS) {
+            assert_eq!(*peer, crate::peer_table::By::Rows(key));
+        }
     }
 
     #[test]
@@ -128,7 +218,7 @@ mod tests {
     fn column_edges() {
         let e = edges(&DEFAULT, 1000.0);
         assert_eq!(e[0], 0.0);
-        assert!((e[1] - 320.0).abs() < 1e-3);
-        assert!((e[4] - 1000.0).abs() < 1e-3);
+        assert!((e[1] - DEFAULT[0] * 1000.0).abs() < 1e-3);
+        assert!((e[6] - 1000.0).abs() < 1e-3);
     }
 }

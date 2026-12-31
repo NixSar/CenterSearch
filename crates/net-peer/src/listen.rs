@@ -13,7 +13,7 @@ use core_protocol::message::{
 };
 
 use crate::node::{Caller, Inner, lock};
-use crate::{MAX_CONNECTIONS, PairOutcome, local, wire};
+use crate::{Key, MAX_CONNECTIONS, PairOutcome, local, wire};
 
 /// The hello and the handshake together take at most this long, however
 /// slowly their bytes arrive.
@@ -23,13 +23,17 @@ pub(crate) const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 /// at most: one address cannot take every place.
 pub(crate) const MAX_UNPROVEN_PER_ADDRESS: usize = 4;
 
+/// Those of all addresses. They have places of their own: silent ones take
+/// none of the [`MAX_CONNECTIONS`] from a paired machine.
+const MAX_UNPROVEN: usize = MAX_CONNECTIONS;
+
 /// A connection being served.
 pub(crate) struct Conn {
     ip: IpAddr,
-    /// A request came that only the holder of a paired machine's key can
-    /// have made. The handshake does not tell: its first message can be sent
-    /// again by whoever saw it.
-    proven: bool,
+    /// The paired machine at the other end, once a request came that only
+    /// the holder of its key can have made. The handshake does not tell: its
+    /// first message can be sent again by whoever saw it.
+    proven: Option<Key>,
     /// The stream once more, to end the connection when the node stops.
     stream: TcpStream,
 }
@@ -45,7 +49,7 @@ impl Drop for Gone<'_> {
 }
 
 /// Accepts connections until the node stops. A connection from outside
-/// the local network, one past [`MAX_CONNECTIONS`] or one past
+/// the local network, one past [`MAX_UNPROVEN`] or one past
 /// [`MAX_UNPROVEN_PER_ADDRESS`] is closed before a byte of it is read.
 pub(crate) fn run(inner: &Arc<Inner>, listener: &TcpListener) {
     let mut next_id = 0u64;
@@ -64,8 +68,9 @@ pub(crate) fn run(inner: &Arc<Inner>, listener: &TcpListener) {
         let ip = addr.ip();
         let full = {
             let conns = lock(&inner.conns);
-            let unproven = conns.values().filter(|c| !c.proven && c.ip == ip);
-            conns.len() >= MAX_CONNECTIONS || unproven.count() >= MAX_UNPROVEN_PER_ADDRESS
+            let unproven = || conns.values().filter(|c| c.proven.is_none());
+            unproven().count() >= MAX_UNPROVEN
+                || unproven().filter(|c| c.ip == ip).count() >= MAX_UNPROVEN_PER_ADDRESS
         };
         if full || !local::is_local(ip) {
             inner.refused.fetch_add(1, Ordering::Relaxed);
@@ -79,7 +84,7 @@ pub(crate) fn run(inner: &Arc<Inner>, listener: &TcpListener) {
         let id = next_id;
         let conn = Conn {
             ip,
-            proven: false,
+            proven: None,
             stream: again,
         };
         lock(&inner.conns).insert(id, conn);
@@ -107,6 +112,30 @@ pub(crate) fn close_all(inner: &Inner) {
     while !lock(&inner.conns).is_empty() && start.elapsed() < Duration::from_secs(2) {
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Gives connection `id` to the paired machine with `key`, unless its place
+/// is kept for another one.
+fn take_place(inner: &Inner, id: u64, key: Key) -> bool {
+    let paired: Vec<Key> = lock(&inner.store).peers().iter().map(|p| p.key).collect();
+    let mut conns = lock(&inner.conns);
+    let served: Vec<Key> = conns.values().filter_map(|c| c.proven).collect();
+    let room = has_room(&served, &key, &paired);
+    if room && let Some(c) = conns.get_mut(&id) {
+        c.proven = Some(key);
+    }
+    room
+}
+
+/// Whether the machine with `key` may have another of the
+/// [`MAX_CONNECTIONS`]. `served` holds the machine of each that is in use.
+/// One is kept for every other paired machine that has none.
+fn has_room(served: &[Key], key: &Key, paired: &[Key]) -> bool {
+    if !served.contains(key) {
+        return true;
+    }
+    let without = paired.iter().filter(|k| !served.contains(k));
+    served.len() + without.count() < MAX_CONNECTIONS
 }
 
 /// One connection: the handshake, then a request and its answer at a
@@ -139,8 +168,14 @@ fn serve(inner: &Inner, id: u64, stream: TcpStream) {
     };
     let mut proven = false;
     loop {
-        // A request arrives whole within the idle time, or not at all.
-        session.set_deadline(Instant::now() + inner.idle);
+        // A request arrives whole within the idle time, or not at all; the
+        // first one at once.
+        let limit = if proven {
+            inner.idle
+        } else {
+            inner.idle.min(HANDSHAKE_LIMIT)
+        };
+        session.set_deadline(Instant::now() + limit);
         let Ok(req) = session.recv::<PeerRequest>() else {
             if !proven {
                 inner.failed.fetch_add(1, Ordering::Relaxed);
@@ -149,8 +184,9 @@ fn serve(inner: &Inner, id: u64, stream: TcpStream) {
         };
         if !proven {
             proven = true;
-            if let Some(c) = lock(&inner.conns).get_mut(&id) {
-                c.proven = true;
+            if !take_place(inner, id, key) {
+                inner.refused.fetch_add(1, Ordering::Relaxed);
+                return;
             }
             inner.taken.fetch_add(1, Ordering::Relaxed);
         }
@@ -285,5 +321,31 @@ fn as_sent(req: &PeerRequest, reply: PeerReply) -> PeerReply {
         rows,
         text,
         files,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_machine_takes_every_connection_but_one_for_each_other_paired_one() {
+        let (a, b, c) = ([1; 32], [2; 32], [3; 32]);
+        let paired = [a, b, c];
+        let free = |served: &[Key], key| has_room(served, &key, &paired);
+        // Two others without a connection: two are kept for them.
+        assert!(free(&[a; MAX_CONNECTIONS - 3], a));
+        assert!(!free(&[a; MAX_CONNECTIONS - 2], a));
+        // One of them has its own by now.
+        let mut served = vec![a; MAX_CONNECTIONS - 3];
+        served.push(b);
+        assert!(free(&served, a));
+        served.push(a);
+        assert!(!free(&served, a));
+        // The first one of a machine is the one kept for it.
+        assert!(free(&served, c));
+        // Alone, it takes all.
+        assert!(has_room(&[a; MAX_CONNECTIONS - 1], &a, &[a]));
+        assert!(!has_room(&[a; MAX_CONNECTIONS], &a, &[a]));
     }
 }

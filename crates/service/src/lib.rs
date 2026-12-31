@@ -19,6 +19,7 @@ mod own_files;
 mod peers;
 mod plugins;
 mod previews;
+mod refusals;
 pub mod removal;
 mod requests;
 mod server;

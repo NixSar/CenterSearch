@@ -123,8 +123,8 @@ CenterSearch indexes nothing that you did not choose.
 
 ## Searching
 
-Type in the search box. Results show Name, Path, Size and Date modified,
-each date in the local time that applied on that date (summer or winter
+Type in the search box. Results show Name, Type, Path, Size, Date modified and
+Date created, each date in the local time that applied on that date (summer or winter
 time). Double-click a result to open it. What can be typed:
 [search.md](search.md).
 
@@ -205,7 +205,7 @@ remembered.
 - Text files of any size are loaded, and pictures of up to 20,000 pixels a side
   (Photoshop files 30,000). Selecting another file ends the loading at once.
   When a file cannot be shown, the pane says why.
-- Files of paired computers: click one in the computer's group. See
+- Files of paired computers: click one in their table. See
   [machines.md](machines.md).
 
 CenterSearch does not save previews to disk. On this computer the pane

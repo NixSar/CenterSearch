@@ -105,6 +105,12 @@ async fn file_manager_there() -> ashpd::zbus::Result<bool> {
 /// paths on its standard input, one per line. The helper holds the
 /// clipboard until another program takes it.
 pub fn copy_files(paths: &[PathBuf], cut: bool) -> io::Result<()> {
+    hold_files(paths, cut, ())
+}
+
+/// As [`copy_files`]; `kept` is dropped once another program has taken the
+/// clipboard.
+pub fn hold_files(paths: &[PathBuf], cut: bool, kept: impl Send + 'static) -> io::Result<()> {
     let mut list = String::new();
     for p in paths {
         let text = p.to_str().ok_or_else(|| {
@@ -122,15 +128,15 @@ pub fn copy_files(paths: &[PathBuf], cut: bool) -> io::Result<()> {
         list.push_str(text);
         list.push('\n');
     }
-    to_helper(if cut { "cut" } else { "copy" }, list)
+    to_helper(if cut { "cut" } else { "copy" }, list, kept)
 }
 
 /// Text on the clipboard, held by the helper as files are.
 pub fn copy_text(text: &str) -> io::Result<()> {
-    to_helper("text", text.to_owned())
+    to_helper("text", text.to_owned(), ())
 }
 
-fn to_helper(what: &str, input: String) -> io::Result<()> {
+fn to_helper(what: &str, input: String, kept: impl Send + 'static) -> io::Result<()> {
     let me = std::env::current_exe()?;
     let mut child = Command::new(me)
         .arg(CLIPBOARD_ARG)
@@ -148,6 +154,7 @@ fn to_helper(what: &str, input: String) -> io::Result<()> {
     // waits for it, so no finished process is left behind.
     std::thread::spawn(move || {
         let _ = child.wait();
+        drop(kept);
     });
     written
 }

@@ -332,6 +332,24 @@ fn clicked_outside(ui: &egui::Ui, search_box: Rect) -> bool {
     beside || !focused
 }
 
+/// Whether text in the box is selected while it has the keyboard.
+pub fn has_selection(ctx: &egui::Context) -> bool {
+    let id = id();
+    let range = || TextEdit::load_state(ctx, id)?.cursor.char_range();
+    ctx.memory(|m| m.has_focus(id)) && range().is_some_and(|r| !r.is_empty())
+}
+
+/// Leaves the cursor where it is and selects nothing.
+pub fn deselect(ctx: &egui::Context) {
+    if let Some(mut state) = TextEdit::load_state(ctx, id())
+        && let Some(range) = state.cursor.char_range()
+    {
+        let at = CCursorRange::one(range.primary);
+        state.cursor.set_char_range(Some(at));
+        state.store(ctx, id());
+    }
+}
+
 /// Puts the cursor of the box holding `text`.
 fn set_cursor(ctx: &egui::Context, id: Id, text: &str, focus: Focus) {
     if let Some(mut state) = TextEdit::load_state(ctx, id) {

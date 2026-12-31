@@ -412,15 +412,15 @@ fn text_of_document(
     Some(shown(text, part, &terms.unwrap_or_default()))
 }
 
-/// The root of the drive or folder an indexed file is in, when that is
-/// there.
-fn root_of(shared: &Shared, path: &str) -> Option<String> {
+/// The root of the drive or folder worked on that an indexed file, or an
+/// indexed folder, is in, when that is there.
+pub(crate) fn root_of(shared: &Shared, path: &str, is_folder: bool) -> Option<String> {
     let name = name_of(path);
     let folder = path[..path.len() - name.len()].trim_end_matches(is_separator);
     let mut prefix = index_store::fold::fold(folder);
     prefix.push(std::path::MAIN_SEPARATOR as u8);
-    let filter = |e: &EntryView| !e.is_dir && e.name == name && e.below(0);
-    // The files of that name below the folder, some at a time.
+    let filter = |e: &EntryView| e.is_dir == is_folder && e.name == name && e.below(0);
+    // Those of that name below the folder, some at a time.
     const ROWS: u32 = 4096;
     let mut start = 0;
     let row = loop {
@@ -462,12 +462,25 @@ pub(crate) enum NotOpened {
 }
 
 /// Opens an indexed file. CenterSearch's own files are given to nobody.
-pub(crate) fn open_indexed(shared: &Shared, path: &str) -> Result<hand::Handed, NotOpened> {
+fn open_indexed(shared: &Shared, path: &str) -> Result<hand::Handed, NotOpened> {
+    if own_files::of(shared).holds(Path::new(path)) {
+        return Err(NotOpened::Own);
+    }
+    let root = root_of(shared, path, false).ok_or(NotOpened::NotIndexed)?;
+    open_in(shared, path, root)
+}
+
+/// Opens a file in the drive or folder with the top folder `root`, unless it
+/// is one of CenterSearch's own.
+pub(crate) fn open_in(
+    shared: &Shared,
+    path: &str,
+    root: String,
+) -> Result<hand::Handed, NotOpened> {
     let own = own_files::of(shared);
     if own.holds(Path::new(path)) {
         return Err(NotOpened::Own);
     }
-    let root = root_of(shared, path).ok_or(NotOpened::NotIndexed)?;
     let opened = hand::open_any_size(path, &[root]).map_err(NotOpened::Refused)?;
     // By another path, such as one with a drive letter of its own.
     match crate::sys::real_path(&opened.file) {

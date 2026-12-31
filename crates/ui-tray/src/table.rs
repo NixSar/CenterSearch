@@ -3,7 +3,7 @@
 
 use core_protocol::message::{MAX_PATH, MatchLine, ResultRow};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Shape, Stroke, Vec2, pos2};
-use ui_tray::format;
+use ui_tray::{columns, format};
 
 /// The size and colors of a table's rows.
 pub(crate) struct Look {
@@ -149,11 +149,13 @@ pub(crate) fn fill(ui: &egui::Ui, rect: Rect, selected: bool, hovered: bool) {
     ui.painter().rect_filled(rect, 2.0, color);
 }
 
-/// A row's name, folder, size and date.
-pub(crate) fn cells(row: &ResultRow, zone: &localtime::Zone) -> [String; 4] {
+/// A row's texts, in the order of [`columns::HEADINGS`].
+pub(crate) fn cells(row: &ResultRow, zone: &localtime::Zone) -> [String; 6] {
+    let date = |at: i64| format::date(at, zone.offset_at(at));
+    let name_cut = row.cut && row.folder.len() + 4 <= MAX_PATH;
     // A cut row shows "..." where it was cut: the folder when it is at the
     // limit, otherwise the name.
-    let folder_cut = row.cut && row.folder.len() + 4 > MAX_PATH;
+    let folder_cut = row.cut && !name_cut;
     let cut = |text: &str, cut: bool| {
         if cut {
             format!("{text}...")
@@ -162,14 +164,21 @@ pub(crate) fn cells(row: &ResultRow, zone: &localtime::Zone) -> [String; 4] {
         }
     };
     [
-        cut(&row.name, row.cut && !folder_cut),
+        cut(&row.name, name_cut),
+        // The ending of a cut name is not known.
+        if name_cut && !row.is_dir {
+            String::new()
+        } else {
+            columns::kind(&row.name, row.is_dir).to_owned()
+        },
         cut(&row.folder, folder_cut),
         if row.is_dir {
             String::new()
         } else {
             format::size(row.size)
         },
-        format::date(row.modified.0, zone.offset_at(row.modified.0)),
+        date(row.modified.0),
+        date(row.created.0),
     ]
 }
 

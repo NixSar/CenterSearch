@@ -10,6 +10,8 @@ use std::path::{Component, Path};
 
 mod open;
 #[cfg(target_os = "linux")]
+pub mod shown;
+#[cfg(target_os = "linux")]
 mod smb;
 mod sys;
 

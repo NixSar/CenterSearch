@@ -49,7 +49,25 @@ impl UnfinishedFiles {
         Self { path }
     }
 
+    /// Held while the list is changed. A file of its own: the list is
+    /// replaced by each change. Where a drive has no locks, there is none.
+    fn lock(&self) -> io::Result<File> {
+        if let Some(folder) = self.path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("lock"))?;
+        match lock.lock() {
+            Err(e) if e.kind() != io::ErrorKind::Unsupported => Err(e),
+            _ => Ok(lock),
+        }
+    }
+
     fn change(&self, change: impl FnOnce(&mut Vec<PathBuf>)) -> io::Result<()> {
+        let _lock = self.lock()?;
         let read = user_file::load::<Listed>(&self.path, "The list of copies", |_| true);
         if !read.writable {
             return Err(io::Error::other(read.problem.unwrap_or_default()));
@@ -149,6 +167,25 @@ mod tests {
         fs::write(&file, "part").unwrap();
         list.clean();
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn changes_at_the_same_time_are_all_kept() {
+        let dir = folder("unfinished-together");
+        let list = UnfinishedFiles::at(dir.join("copies.toml"));
+        let file = |i: u64| dir.join(name(i));
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let (list, file) = (&list, &file);
+                s.spawn(move || {
+                    for n in 0..10 {
+                        list.add(&file(i * 100 + n)).unwrap();
+                    }
+                });
+            }
+        });
+        let read = user_file::load::<Listed>(&list.path, "The list of copies", |_| true);
+        assert_eq!(read.value.files.len(), 80);
     }
 
     #[test]

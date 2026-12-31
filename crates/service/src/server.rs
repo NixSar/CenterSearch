@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use channel::{Connection, Framed, Listener};
 use core_protocol::ProtocolError;
@@ -17,6 +17,7 @@ use core_protocol::peer::{PeerInfo, PeerPolicy};
 
 use crate::peers::Limits;
 use crate::plugins::{Collect, Collected};
+use crate::refusals::Refusals;
 use crate::requests::{self, Ended, Prepared, Stop};
 use crate::text_search::Looking;
 use crate::{Shared, copies, drives, network, previews};
@@ -34,43 +35,13 @@ const MAX_CONNECTIONS: usize = 32;
 /// Messages read from one connection before they are answered, at most.
 const MAX_WAITING: usize = 256;
 
-/// Refused connections are logged at most this often, with a count.
-const REFUSALS_LOGGED_EVERY: Duration = Duration::from_secs(60);
-
-/// Counts refused connections and logs them now and then, so a flood of
-/// them does not flood the log.
-struct Refusals {
-    count: u64,
-    last_logged: Option<Instant>,
-}
-
-impl Refusals {
-    fn note(&mut self, shared: &Shared, why: &str) {
-        self.count += 1;
-        if self
-            .last_logged
-            .is_none_or(|t| t.elapsed() >= REFUSALS_LOGGED_EVERY)
-        {
-            shared.log.warn(format!(
-                "{} tray connection(s) refused, the last: {why}",
-                self.count
-            ));
-            self.count = 0;
-            self.last_logged = Some(Instant::now());
-        }
-    }
-}
-
 /// Accepts tray apps until the service stops, then waits for their
 /// threads, so the channel is free again when the service has stopped.
 /// A connection from another user than the service's own, or one past
 /// [`MAX_CONNECTIONS`], is closed at once, before a thread is made for it.
 pub(crate) fn listen(shared: Arc<Shared>, listener: Listener) {
     let mut served: Vec<thread::JoinHandle<()>> = Vec::new();
-    let mut refusals = Refusals {
-        count: 0,
-        last_logged: None,
-    };
+    let mut refusals = Refusals::of("tray connection(s)");
     while !shared.stopping.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok(conn) => {
@@ -200,7 +171,7 @@ fn run(
         peers: None,
         looking: Vec::new(),
         preview: None,
-        copy: None,
+        copies: HashSet::new(),
         opening: Vec::new(),
         arrived: VecDeque::new(),
         excluded: HashMap::new(),
@@ -212,9 +183,10 @@ fn run(
     }
     drop(conn.preview.take());
     drop(std::mem::take(&mut conn.opening));
-    if let Some((machine, copy)) = conn.copy.take()
-        && !shared.stopping.load(Ordering::SeqCst)
-    {
+    for (machine, copy) in conn.copies.drain() {
+        if shared.stopping.load(Ordering::SeqCst) {
+            break;
+        }
         copies::close(shared, &machine, copy);
     }
     for thread in conn.looking {
@@ -237,8 +209,8 @@ struct Conn {
     peers: Option<(u64, mpsc::Receiver<net_peer::Answered>)>,
     /// What the window waits for about the file in its preview pane.
     preview: Option<previews::Waiting>,
-    /// The machine whose file is being copied, and the copy's number.
-    copy: Option<(String, u64)>,
+    /// The files being copied: the machine and its number for the copy.
+    copies: HashSet<(String, u64)>,
     /// The network folders being opened for this window.
     opening: Vec<network::Opening>,
     /// The threads that look files up by their text and that answer for the
@@ -694,14 +666,19 @@ fn answer(
                 ask,
             } => {
                 let of = (machine, copy);
+                let opens = matches!(ask, FileAsk::Open { .. });
                 let closes = matches!(ask, FileAsk::Close);
                 let reply = while_reading(&shared.stopping, link, &mut conn.arrived, id, |stop| {
                     copies::ask(shared, &of.0, copy, ask, stop)
                 });
                 // Known before the reply is sent: the connection may be
                 // gone by then.
-                let over = closes || matches!(reply, Ok(FileReply::Refused(_)));
-                conn.copy = (!over).then_some(of);
+                let none = matches!(reply, Ok(FileReply::Refused(_) | FileReply::Wait));
+                if closes || none {
+                    conn.copies.remove(&of);
+                } else if opens {
+                    conn.copies.insert(of);
+                }
                 link.send(&ServiceReply::File { id, reply: reply? })?;
             }
             asked @ (TrayRequest::PreviewText { .. }
@@ -729,6 +706,8 @@ fn answer(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     /// Works until it is told to end; gives up after ten seconds.

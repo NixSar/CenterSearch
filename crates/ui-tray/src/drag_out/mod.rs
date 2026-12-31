@@ -5,6 +5,7 @@
 //! is deleted or moved here.
 
 use crate::actions;
+use crate::copying::Item;
 use crate::model::Gathered;
 use crate::selection::usable;
 use core_protocol::message::ResultRow;
@@ -66,6 +67,9 @@ enum Stage<F> {
         generation: u64,
         file: Option<PathBuf>,
     },
+    /// The button went down on a row of the paired computers' table: what
+    /// would be dragged.
+    PressedPaired(Vec<Item>),
     /// Waits for rows that have not arrived.
     Gathering {
         ranges: Vec<Range<u32>>,
@@ -132,8 +136,7 @@ impl<S: Start> DragOut<S> {
     }
 
     /// Tells the pressed row once the mouse has pulled it far enough.
-    /// `generation` is the list's now, `find` tells a file's row in it. A
-    /// finger scrolls the list instead.
+    /// `generation` is the list's now, `find` tells a file's row in it.
     pub fn pulled(
         &mut self,
         ctx: &egui::Context,
@@ -148,15 +151,7 @@ impl<S: Start> DragOut<S> {
         else {
             return Pull::No;
         };
-        let pulled = ctx.input(|i| {
-            let p = &i.pointer;
-            p.primary_down()
-                && !i.any_touches()
-                && p.press_origin()
-                    .zip(p.latest_pos())
-                    .is_some_and(|(from, to)| from.distance(to) > MOVED)
-        });
-        if !pulled {
+        if !far_enough(ctx) {
             return Pull::No;
         }
         let now = if *of == generation {
@@ -170,6 +165,45 @@ impl<S: Start> DragOut<S> {
                 self.stage = Stage::Over;
                 Pull::ListChanged
             }
+        }
+    }
+
+    /// Files of paired computers, dragged when the mouse pulls them.
+    pub fn press_paired(&mut self, items: Vec<Item>) {
+        self.stage = Stage::PressedPaired(items);
+    }
+
+    /// Tells the files of [`Self::press_paired`], once, when the mouse has
+    /// pulled them far enough; [`Self::begin_with`] goes on.
+    pub fn pulled_paired(&mut self, ctx: &egui::Context) -> Option<Vec<Item>> {
+        let Stage::PressedPaired(items) = &mut self.stage else {
+            return None;
+        };
+        let items = far_enough(ctx).then(|| std::mem::take(items))?;
+        self.stage = Stage::Over;
+        Some(items)
+    }
+
+    /// Drags the files that `find` gives, called on a thread of its own.
+    pub fn begin_with(
+        &mut self,
+        find: impl FnOnce() -> io::Result<Option<S::Files>> + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Step {
+        self.stage = Stage::Over;
+        let (tell, found) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("drag-files".into())
+            .spawn(move || {
+                let _ = tell.send(find());
+                wake();
+            });
+        match spawned {
+            Ok(_) => {
+                self.stage = Stage::Finding(found);
+                Step::Nothing
+            }
+            Err(e) => Step::Refused(not_dragged(&e)),
         }
     }
 
@@ -198,7 +232,9 @@ impl<S: Start> DragOut<S> {
             return Step::Nothing;
         }
         match &self.stage {
-            Stage::Idle | Stage::Pressed { .. } | Stage::Over => Step::Nothing,
+            Stage::Idle | Stage::Pressed { .. } | Stage::PressedPaired(_) | Stage::Over => {
+                Step::Nothing
+            }
             Stage::Gathering {
                 ranges,
                 generation: of,
@@ -252,21 +288,21 @@ impl<S: Start> DragOut<S> {
         if let Some(refusal) = actions::name_refusal(&paths) {
             return Step::Refused(refusal);
         }
-        let (tell, found) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("drag-files".into())
-            .spawn(move || {
-                let _ = tell.send(S::find(paths));
-                wake();
-            });
-        match spawned {
-            Ok(_) => {
-                self.stage = Stage::Finding(found);
-                Step::Nothing
-            }
-            Err(e) => Step::Refused(not_dragged(&e)),
-        }
+        self.begin_with(move || S::find(paths), wake)
     }
+}
+
+/// Whether the mouse, with the button held, is away from where it went
+/// down. A finger scrolls the list instead.
+fn far_enough(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let p = &i.pointer;
+        p.primary_down()
+            && !i.any_touches()
+            && p.press_origin()
+                .zip(p.latest_pos())
+                .is_some_and(|(from, to)| from.distance(to) > MOVED)
+    })
 }
 
 fn not_dragged(e: &io::Error) -> String {
