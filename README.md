@@ -14,12 +14,19 @@
 
 </div>
 
-CenterSearch is written in Rust and built on lightning-fast algorithms. Its
-speed depends on the file system.
+CenterSearch searches your computer and the computers on your local network that
+you pair with it. It is written in Rust, built on very fast algorithms and
+designed to handle millions of files. The actual speed depends on the file
+system.
 
-Press the keyboard shortcut and it pops up. Find any file or folder by name,
-search the text inside documents and, with the help of local AI, the text
-inside images.
+A keyboard shortcut of your choice (Ctrl+Alt+S by default) opens it and sends it
+back to the tray. As you type, it finds files and folders by name. Turn on the
+included Documents and OCR plugins, and it also searches the text inside your
+documents and, with the help of local AI, inside your images. The AI is
+PaddleOCR, which runs on your GPU, NPU or CPU. All three are perfectly usable on
+most systems, but the speed varies, and the GPU is the fastest.
+
+You can open and copy files from paired computers.
 
 It is private: nothing ever leaves your computers, and the text read from your
 files is encrypted at rest.
