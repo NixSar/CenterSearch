@@ -561,7 +561,7 @@ fn read_page(
     let plugins = &shared.plugins;
     let run = plugins.worker_run(&worker).ok_or(NO_OCR)?;
     let (id, answer) = plugins
-        .hand_for_answer(&worker, &from, |id, file| WorkerTask::Ocr {
+        .hand_for_answer(&worker, run, &from, |id, file| WorkerTask::Ocr {
             id,
             image: 0,
             file,

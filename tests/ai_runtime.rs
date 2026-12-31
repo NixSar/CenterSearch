@@ -615,15 +615,24 @@ impl Tray {
     /// A search by name order: each row's name and, for a file found by
     /// its text, the matching line with the matched parts in [ ].
     fn search(&mut self, text: &str) -> Vec<(String, Option<String>)> {
-        self.search_all(text).0
+        self.ask(TrayRequest::Query, text).0
     }
 
-    /// The same, with the rows the paired machines gave.
+    /// The same, with the rows the paired machines give when they are asked.
     fn search_all(&mut self, text: &str) -> (Rows, Rows) {
+        (self.search(text), self.ask(TrayRequest::AskPeers, text).1)
+    }
+
+    /// The rows of this computer and of the paired machines in the answers.
+    fn ask(
+        &mut self,
+        request: fn(core_protocol::message::Query) -> TrayRequest,
+        text: &str,
+    ) -> (Rows, Rows) {
         use core_protocol::message::{Query, RowRange, Sort, SortKey, Source};
         let id = self.id();
         self.link
-            .send(&TrayRequest::Query(Query {
+            .send(&request(Query {
                 id,
                 text: text.into(),
                 filters: Vec::new(),

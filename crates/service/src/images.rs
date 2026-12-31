@@ -16,14 +16,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ai_runtime::folders::{folder_of, is_separator};
 use ai_runtime::hand::{self, Refused};
 use ai_runtime::queue::{
-    Answer, End, Event, Found, KINDS, Online, Pick, Queue, Sent, Workers, task_of,
+    self, Answer, End, Event, Found, KINDS, Online, Pick, Queue, Sent, Workers, task_of,
 };
 use core_protocol::images::{
     IMAGE_EXTENSIONS, ImagesStatus, MAX_IMAGE_NOTICES, Protection, WorkKind, WorkStatus, endings_of,
 };
 use core_protocol::message::{
-    ImageId, MAX_MESSAGE, Notice, PluginKind, PluginState, PluginStatus, RequestId,
-    ServiceToWorker, WorkerTask, WorkerToService,
+    ImageId, MAX_MESSAGE, Notice, PluginKind, PluginState, PluginStatus, RequestId, WorkerTask,
+    WorkerToService,
 };
 use index_store::{EntryFilter, EntryView, PathFilter, SearchRequest, SortKey};
 use media_db::crypt::{Key, PasswordKey};
@@ -210,6 +210,26 @@ impl Images {
 
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Does `look` while nothing waits for the state. `None` when the store
+    /// was locked, closed or emptied meanwhile: what was found is dropped,
+    /// and looked for again later.
+    fn unheld<'a, T>(
+        &'a self,
+        held: MutexGuard<'a, State>,
+        look: impl FnOnce() -> T,
+    ) -> Option<(MutexGuard<'a, State>, T)> {
+        drop(held);
+        let found = look();
+        let held = self.state();
+        // Only the thread that looks makes a queue: one that is there is the
+        // same.
+        if held.queue.is_none() {
+            self.want_pass();
+            return None;
+        }
+        Some((held, found))
     }
 
     pub fn want_pass(&self) {
@@ -1215,25 +1235,41 @@ fn tick(shared: &Shared) {
         every = every.min(PASS_AGAIN);
     }
     let due = st.last_pass.is_none_or(|at| at.elapsed() >= every);
-    let mut online = Vec::new();
+    let mut compared = None;
     if images.pass_wanted.swap(false, Ordering::Relaxed) || due || new {
         st.last_pass = Some(Instant::now());
         // Where one still has not come back, no other is opened.
         st.late = opening_on(&shared.images.opening).clone();
-        let found = index_files(shared, &readings);
-        st.again = match (found.changing.is_empty(), st.again) {
+        let left = queue.left_out();
+        let Some(db) = st.db.clone() else {
+            return;
+        };
+        // What the index knew the files of before and after they were taken
+        // from it. A file there that is not in the scope (any more) loses
+        // what was read from it.
+        let look = || {
+            let found = index_files(shared, &readings);
+            let after = indexed(shared);
+            let settled_roots = settled(&settled(&roots, &before), &after);
+            let places = all_places(shared, &before, &after);
+            let pass = queue::compare(&db, &found, places, left);
+            (pass, found.changing.is_empty(), settled_roots)
+        };
+        let Some((held, (pass, at_rest, settled_roots))) = images.unheld(guard, look) else {
+            return;
+        };
+        guard = held;
+        let st = &mut *guard;
+        let Some(queue) = &mut st.queue else {
+            return;
+        };
+        st.again = match (at_rest, st.again) {
             (true, _) => None,
             // A file that never comes to rest is not looked at all the time.
             (false, Some(waited)) => Some((waited * 2).min(timing.pass_every)),
             (false, None) => Some(timing.settled_after),
         };
-        // What the index knew the files of before and after they were taken
-        // from it. A file there that is not in the scope (any more) loses
-        // what was read from it.
-        let after = indexed(shared);
-        let settled_roots = settled(&settled(&roots, &before), &after);
-        let places = all_places(shared, &before, &after);
-        let end = queue.pass(&found, &settled_roots, places);
+        let end = pass.and_then(|pass| queue.store(pass, &settled_roots));
         if let Err(e) = &end
             && e.is_store()
         {
@@ -1255,8 +1291,11 @@ fn tick(shared: &Shared) {
         }
         st.taken = known;
         st.read.clone_from(&picked);
-        online = queue.online_only();
+        compared = Some(db);
     }
+    let Some(queue) = &mut guard.queue else {
+        return;
+    };
     let offline: Vec<String> = before
         .iter()
         .filter(|i| i.offline)
@@ -1289,9 +1328,11 @@ fn tick(shared: &Shared) {
         };
         events.extend(queue.answer(&from, id, answer, now));
     }
-    if !online.is_empty() {
+    if let Some(db) = compared {
         // Nothing waits for it, as for the opening of a file below.
         drop(guard);
+        let online = queue::online_only(&db);
+        drop(db);
         let back = back_on_disk(shared, online, &readings, &before);
         guard = images.state();
         if let Some(queue) = &mut guard.queue {
@@ -1860,7 +1901,7 @@ impl Workers for Port<'_> {
         self.shared.plugins.worker_end(worker, run)
     }
 
-    fn load(&mut self, worker: &str, kind: WorkKind, model: &str) -> Option<RequestId> {
+    fn load(&mut self, worker: &str, run: u64, kind: WorkKind, model: &str) -> Option<RequestId> {
         let plugins = &self.shared.plugins;
         let does = plugins
             .workers()
@@ -1871,14 +1912,10 @@ impl Workers for Port<'_> {
         if !does || !core_protocol::images::model_file_ok(model) || !path.is_file() {
             return None;
         }
-        plugins.ask_worker(worker, |id| ServiceToWorker::LoadModel {
-            id,
-            task: kind,
-            path: path.display().to_string(),
-        })
+        plugins.load_model(worker, run, kind, path.display().to_string())
     }
 
-    fn work(&mut self, worker: &str, kind: WorkKind, image: ImageId, path: &str) -> Sent {
+    fn work(&mut self, worker: &str, run: u64, kind: WorkKind, image: ImageId, path: &str) -> Sent {
         let Some(reading) = self.readings.iter().find(|r| r.kind == kind) else {
             return Sent::NotNow;
         };
@@ -1937,7 +1974,8 @@ impl Workers for Port<'_> {
                 categories: Vec::new(),
             },
         };
-        match self.shared.plugins.hand_work(worker, &handed.file, task) {
+        let plugins = &self.shared.plugins;
+        match plugins.hand_work(worker, run, &handed.file, task) {
             Ok(id) => Sent::Id(id),
             Err(_) => Sent::NotNow,
         }
@@ -2367,6 +2405,27 @@ mod tests {
         }
         drop(db);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_waits_while_files_are_compared_with_the_store() {
+        let images = Images::new(Path::new("nowhere"), false, KeyStore::default());
+        let db = Arc::new(MediaDb::in_memory().unwrap());
+        let queue = || Some(Queue::new(Arc::clone(&db), Default::default()));
+        images.pass_wanted.store(false, Ordering::Relaxed);
+        images.state().queue = queue();
+        let free = || images.state.try_lock().is_ok();
+        let (held, was_free) = images.unheld(images.state(), free).unwrap();
+        assert!(was_free, "searches and Settings go on");
+        assert!(!free(), "held again to store what was found");
+        drop(held);
+        assert!(!images.pass_wanted.load(Ordering::Relaxed));
+
+        // Locked meanwhile: nothing is stored, and it is done again.
+        let lock = || images.state().lock();
+        assert!(images.unheld(images.state(), lock).is_none());
+        assert!(images.pass_wanted.load(Ordering::Relaxed));
+        assert!(free());
     }
 
     #[test]

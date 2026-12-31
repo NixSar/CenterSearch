@@ -111,6 +111,60 @@ pub(crate) enum Keys {
     History,
 }
 
+/// What was pressed while "Change…" waits.
+#[derive(Debug, PartialEq, Eq)]
+enum Captured {
+    Nothing,
+    /// It waits no longer: Esc, or a window that is closing or behind
+    /// another program, which asks for nothing.
+    Over,
+    /// Not a shortcut, and why.
+    Refused(&'static str),
+    Taken(Shortcut),
+}
+
+/// Takes the keys pressed, so nothing else on the page reads them, and tells
+/// what the first one is.
+fn captured(ctx: &egui::Context) -> Captured {
+    let away = ctx.input(|i| {
+        let v = i.viewport();
+        v.close_requested() || v.focused == Some(false)
+    });
+    if away {
+        return Captured::Over;
+    }
+    let (press, clipboard) = ctx.input_mut(|i| {
+        let (mut first, mut clipboard) = (None, false);
+        i.events.retain(|e| {
+            match e {
+                egui::Event::Key { .. } | egui::Event::Text(_) => first = first.or(press(e)),
+                // The copy, cut and paste keys arrive as these, without
+                // saying which keys they were.
+                egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {
+                    clipboard = true;
+                }
+                _ => return true,
+            }
+            false
+        });
+        (first, clipboard)
+    });
+    let Some((key, held)) = press else {
+        return match clipboard {
+            true => Captured::Refused(
+                "The keys for copy, cut and paste cannot be used. Choose another.",
+            ),
+            false => Captured::Nothing,
+        };
+    };
+    match pressed(key, held.ctrl, held.alt, held.shift) {
+        Pressed::Cancel => Captured::Over,
+        Pressed::KeyNotOffered => Captured::Refused("This key cannot be used. Choose another."),
+        Pressed::NeedsCtrlOrAlt => Captured::Refused("Hold Ctrl or Alt and press the key with it."),
+        Pressed::Taken(shortcut) => Captured::Taken(shortcut),
+    }
+}
+
 impl Window {
     /// The chosen shortcut that does not work: Windows refused it when the
     /// program started.
@@ -141,59 +195,19 @@ impl Window {
         })
     }
 
-    /// While "Change…" waits: takes the keys pressed, so nothing else on
-    /// the page reads them, and makes the first one the shortcut.
+    /// While "Change…" waits: makes the first keys pressed the shortcut.
     pub(super) fn capture_shortcut(&mut self, ctx: &egui::Context) {
         let Some(which) = self.shortcut_capture else {
             return;
         };
-        // A window that is closing or behind another program asks for
-        // nothing.
-        let away = ctx.input(|i| {
-            let v = i.viewport();
-            v.close_requested() || v.focused == Some(false)
-        });
-        if away {
-            self.shortcut_capture = None;
-            self.shortcut_note = None;
-            return;
-        }
-        let (press, clipboard) = ctx.input_mut(|i| {
-            let (mut first, mut clipboard) = (None, false);
-            i.events.retain(|e| {
-                match e {
-                    egui::Event::Key { .. } | egui::Event::Text(_) => first = first.or(press(e)),
-                    // The copy, cut and paste keys arrive as these, without
-                    // saying which keys they were.
-                    egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {
-                        clipboard = true;
-                    }
-                    _ => return true,
-                }
-                false
-            });
-            (first, clipboard)
-        });
-        let note = |text: &str| Some((which, text.to_owned()));
-        let Some((key, held)) = press else {
-            if clipboard {
-                self.shortcut_note =
-                    note("The keys for copy, cut and paste cannot be used. Choose another.");
-            }
-            return;
-        };
-        match pressed(key, held.ctrl, held.alt, held.shift) {
-            Pressed::Cancel => {
+        match captured(ctx) {
+            Captured::Nothing => {}
+            Captured::Over => {
                 self.shortcut_capture = None;
                 self.shortcut_note = None;
             }
-            Pressed::KeyNotOffered => {
-                self.shortcut_note = note("This key cannot be used. Choose another.");
-            }
-            Pressed::NeedsCtrlOrAlt => {
-                self.shortcut_note = note("Hold Ctrl or Alt and press the key with it.");
-            }
-            Pressed::Taken(shortcut) => {
+            Captured::Refused(why) => self.shortcut_note = Some((which, why.to_owned())),
+            Captured::Taken(shortcut) => {
                 self.shortcut_capture = None;
                 self.choose_shortcut(which, Some(shortcut));
             }
@@ -332,6 +346,94 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// What these events come to, and those left for the page.
+    fn after(events: Vec<egui::Event>, window: egui::ViewportInfo) -> (Captured, usize) {
+        let mut input = egui::RawInput {
+            events,
+            ..egui::RawInput::default()
+        };
+        input.viewports.insert(egui::ViewportId::ROOT, window);
+        let mut out = None;
+        let _ = egui::Context::default().run_ui(input, |ui| {
+            out.get_or_insert_with(|| {
+                let got = captured(ui.ctx());
+                (got, ui.input(|i| i.events.len()))
+            });
+        });
+        out.unwrap()
+    }
+
+    fn in_front(events: Vec<egui::Event>) -> (Captured, usize) {
+        let window = egui::ViewportInfo {
+            focused: Some(true),
+            ..Default::default()
+        };
+        after(events, window)
+    }
+
+    const CTRL_ALT: egui::Modifiers = egui::Modifiers::CTRL.plus(egui::Modifiers::ALT);
+
+    #[test]
+    fn the_first_keys_pressed_are_the_new_shortcut_and_nothing_else_reads_them() {
+        let events = vec![
+            key(egui::Key::S, CTRL_ALT),
+            egui::Event::Text("s".into()),
+            key(egui::Key::F5, egui::Modifiers::CTRL),
+            egui::Event::PointerGone,
+        ];
+        let taken = Captured::Taken(ui_tray::shortcut::DEFAULT);
+        assert_eq!(in_front(events), (taken, 1));
+        assert_eq!(in_front(Vec::new()), (Captured::Nothing, 0));
+    }
+
+    #[test]
+    fn keys_that_make_no_shortcut_say_why() {
+        let refused = |event: egui::Event| match in_front(vec![event]) {
+            (Captured::Refused(why), 0) => why,
+            other => panic!("{other:?}"),
+        };
+        let none = egui::Modifiers::NONE;
+        assert!(refused(key(egui::Key::S, none)).starts_with("Hold Ctrl or Alt"));
+        let shift = egui::Modifiers::SHIFT;
+        assert!(refused(key(egui::Key::S, shift)).starts_with("Hold Ctrl or Alt"));
+        assert!(refused(key(egui::Key::F20, CTRL_ALT)).starts_with("This key"));
+        for event in [
+            egui::Event::Copy,
+            egui::Event::Cut,
+            egui::Event::Paste("x".into()),
+        ] {
+            assert!(refused(event).starts_with("The keys for copy, cut and paste"));
+        }
+    }
+
+    #[test]
+    fn esc_and_a_window_that_closes_or_is_behind_end_the_choice() {
+        let esc = key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(in_front(vec![esc]).0, Captured::Over);
+        let press = || vec![key(egui::Key::S, CTRL_ALT)];
+        let behind = egui::ViewportInfo {
+            focused: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(after(press(), behind).0, Captured::Over);
+        let closing = egui::ViewportInfo {
+            focused: Some(true),
+            events: vec![egui::ViewportEvent::Close],
+            ..Default::default()
+        };
+        assert_eq!(after(press(), closing).0, Captured::Over);
+    }
 
     #[test]
     fn every_key_on_offer_is_a_key_the_window_can_be_told_of() {

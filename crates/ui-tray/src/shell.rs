@@ -698,6 +698,27 @@ pub fn hotkey(on: fn(Action)) -> Option<Hotkey> {
     })
 }
 
+/// Puts `new` in the place of `current`, which is given up only once `new`
+/// is registered; `told` hears of the new one in between. `false` when it is
+/// refused: `current` stays.
+#[cfg(windows)]
+fn replace<T: Copy>(
+    current: &mut Option<T>,
+    new: Option<T>,
+    register: impl FnOnce(T) -> bool,
+    told: impl FnOnce(Option<T>),
+    unregister: impl FnOnce(T),
+) -> bool {
+    if new.is_some_and(|new| !register(new)) {
+        return false;
+    }
+    told(new);
+    if let Some(old) = std::mem::replace(current, new) {
+        unregister(old);
+    }
+    true
+}
+
 #[cfg(windows)]
 impl Hotkey {
     /// The shortcut that works now.
@@ -723,20 +744,20 @@ impl Hotkey {
                 held.set(Modifiers::CONTROL, s.ctrl);
                 held.set(Modifiers::ALT, s.alt);
                 held.set(Modifiers::SHIFT, s.shift);
-                let key = HotKey::new(Some(held), code);
-                if self.manager.register(key).is_err() {
-                    return false;
-                }
-                Some((s, key))
+                Some((s, HotKey::new(Some(held), code)))
             }
             None => None,
         };
-        HOTKEY_ID.store(new.map_or(0, |(_, key)| key.id()), Ordering::Relaxed);
-        if let Some((_, old)) = self.current.take() {
-            let _ = self.manager.unregister(old);
-        }
-        self.current = new;
-        true
+        let manager = &self.manager;
+        replace(
+            &mut self.current,
+            new,
+            |(_, key)| manager.register(key).is_ok(),
+            |new| HOTKEY_ID.store(new.map_or(0, |(_, key)| key.id()), Ordering::Relaxed),
+            |(_, old)| {
+                let _ = manager.unregister(old);
+            },
+        )
     }
 }
 
@@ -1087,6 +1108,31 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_old_shortcut_is_given_up_only_once_the_new_one_is_registered() {
+        let set = |mut current: Option<u8>, new: Option<u8>, takes: bool| {
+            let steps = std::cell::RefCell::new(Vec::new());
+            let step = |what: String| steps.borrow_mut().push(what);
+            let register = |n: u8| {
+                step(format!("register {n}"));
+                takes
+            };
+            let told = |new: Option<u8>| step(format!("told {new:?}"));
+            let unregister = |old: u8| step(format!("unregister {old}"));
+            let done = replace(&mut current, new, register, told, unregister);
+            (done, current, steps.into_inner().join(", "))
+        };
+        let steps = "register 2, told Some(2), unregister 1".to_owned();
+        assert_eq!(set(Some(1), Some(2), true), (true, Some(2), steps));
+        let refused = "register 2".to_owned();
+        assert_eq!(set(Some(1), Some(2), false), (false, Some(1), refused));
+        let first = "register 2, told Some(2)".to_owned();
+        assert_eq!(set(None, Some(2), true), (true, Some(2), first));
+        let cleared = "told None, unregister 1".to_owned();
+        assert_eq!(set(Some(1), None, true), (true, None, cleared));
+    }
 
     #[test]
     fn shortcut_session_keeps_its_name() {

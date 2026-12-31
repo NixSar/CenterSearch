@@ -33,6 +33,7 @@ the files it reads: `endings = ["pdf", "docx"]`. A text setting with the key
 
 A plugin that needs longer than 10 minutes for a single step (see "A plugin that
 stands still") sets its own time: `hung_after_minutes = 30`, from 1 to 1440.
+Loading its model has 5 minutes at most.
 
 Settings the plugin offers follow as `[[setting]]` entries. A label that
 ends in brackets shows what is in them as the setting's explanation. A plugin file
@@ -98,7 +99,7 @@ The row of an enabled plugin says what it is doing:
 A plugin is left alone as long as it goes forward, however slow the computer is:
 each finished file, page of a long document, model or search is a step. When no
 step comes for 10 minutes, or the time the plugin sets itself, it is ended and
-started again. The file it stood still on comes after the others; the third
+started again; while it loads its model, after 5 minutes at most. The file it stood still on comes after the others; the third
 time it stays failed. A plugin is not disabled for this. The time the computer
 sleeps does not count.
 

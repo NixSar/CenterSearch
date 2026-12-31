@@ -100,6 +100,8 @@ const LONGEST_GAP: Duration = Duration::from_secs(5);
 /// How often the plugins folder is looked at for new, changed and removed
 /// plugin files.
 const SYNC_EVERY: Duration = Duration::from_secs(2);
+/// Minutes a plugin may stand still while it loads its model, at most.
+const LOAD_MINUTES: u32 = 5;
 
 /// How a plugin program is started: with few rights (a release), or as
 /// the service itself (tests on the host).
@@ -127,6 +129,9 @@ pub(crate) trait Process: Send {
     /// Gives the program a file the service opened. The number names the
     /// file in the task that follows.
     fn hand(&mut self, file: &File) -> Result<u64, String>;
+    /// Closes a file in the program that no task names. On Linux the program
+    /// passes over it by itself.
+    fn take_back(&mut self, _number: u64) {}
 }
 
 impl Process for std::process::Child {
@@ -143,6 +148,11 @@ impl Process for std::process::Child {
             let _ = file;
             Err("no file can be handed to it".into())
         }
+    }
+
+    #[cfg(windows)]
+    fn take_back(&mut self, number: u64) {
+        crate::sys::take_back_from_child(self, number);
     }
 }
 
@@ -323,12 +333,52 @@ struct Running {
     /// What it was asked for and has not answered. It does one thing after
     /// the other: an answer says that all before it is over too.
     out: Vec<RequestId>,
+    /// Those of them that are models to load.
+    loads: Vec<RequestId>,
     /// How long it has had work since its last step.
     still: Duration,
     /// It gave an image back: its end is no crash on that image.
     gave_back: bool,
     /// It runs where the system gives it no GPU or NPU.
     card_closed: bool,
+}
+
+impl Running {
+    /// Whether a message is one to act on: an answer is only while the plugin
+    /// was asked for it and has not given it. One that ends what it was asked
+    /// is noted. A message that comes with the work is a step.
+    fn takes(&mut self, msg: &WorkerToService) -> bool {
+        let answer = match msg {
+            WorkerToService::TextRead(done) => Some((done.task, true)),
+            WorkerToService::Tagged(tagged) => Some((tagged.task, true)),
+            WorkerToService::SearchRows { id, done, .. } => Some((*id, *done)),
+            WorkerToService::SettingsApplied { id }
+            | WorkerToService::ModelLoaded { id }
+            | WorkerToService::ModelRefused { id, .. }
+            | WorkerToService::GivenBack { id, .. }
+            | WorkerToService::TaskFailed { id, .. } => Some((*id, true)),
+            WorkerToService::Pong { .. }
+            | WorkerToService::Progress
+            | WorkerToService::Hardware(_) => None,
+        };
+        if let Some((id, ends)) = answer {
+            if !self.out.contains(&id) {
+                return false;
+            }
+            if ends {
+                self.out.retain(|out| *out > id);
+                self.loads.retain(|load| *load > id);
+            }
+        }
+        // A ping is answered beside the work: that is no step.
+        if !matches!(
+            msg,
+            WorkerToService::Pong { .. } | WorkerToService::Hardware(_)
+        ) {
+            self.still = Duration::ZERO;
+        }
+        true
+    }
 }
 
 struct Pending {
@@ -529,6 +579,13 @@ impl Entry {
             return false;
         }
         run.still += gap.min(LONGEST_GAP);
+        // What it was asked first is what it does now.
+        let loads = run.out.first().is_some_and(|id| run.loads.contains(id));
+        let minutes = if loads {
+            minutes.min(LOAD_MINUTES)
+        } else {
+            minutes
+        };
         run.still >= minute * minutes
     }
 }
@@ -617,8 +674,10 @@ impl Plugins {
     /// The number of a worker's current run, when it may be given image
     /// work: it is a worker with no network access, on, and running.
     pub fn worker_run(&self, folder: &str) -> Option<u64> {
-        let entries = self.entries();
-        let e = entries.get(folder)?;
+        self.run_for_work(self.entries().get(folder)?)
+    }
+
+    fn run_for_work(&self, e: &Entry) -> Option<u64> {
         let fit = matches!(&e.desc, Ok(d) if d.kind == PluginKind::Worker
             && d.network == NetworkAccess::None)
             && network_shut(self.rights, e.network_enforced);
@@ -635,28 +694,37 @@ impl Plugins {
             .map_or(End::ByService, |(_, end)| end)
     }
 
-    /// Sends a worker a message about image work; gives the message's id.
-    pub fn ask_worker(
+    /// Has this run of a worker load a model; gives the request's id.
+    pub fn load_model(
         &self,
         folder: &str,
-        make: impl FnOnce(RequestId) -> ServiceToWorker,
+        run: u64,
+        task: WorkKind,
+        path: String,
     ) -> Option<RequestId> {
         let mut entries = self.entries();
-        let run = entries.get_mut(folder)?.running.as_mut()?;
+        let e = entries.get_mut(folder)?;
+        if self.run_for_work(e) != Some(run) {
+            return None;
+        }
+        let run = e.running.as_mut()?;
         let id = self.id();
-        run.queue.try_send(Out::Msg(make(id))).ok()?;
+        let msg = ServiceToWorker::LoadModel { id, task, path };
+        run.queue.try_send(Out::Msg(msg)).ok()?;
         run.out.push(id);
+        run.loads.push(id);
         Some(id)
     }
 
-    /// Gives a worker an opened image and the task for it.
+    /// Gives this run of a worker an opened image and the task for it.
     pub fn hand_work(
         &self,
         folder: &str,
+        run: u64,
         file: &File,
         task: impl FnOnce(RequestId, u64) -> WorkerTask,
     ) -> Result<RequestId, String> {
-        self.hand_to(folder, file, task, None)
+        self.hand_to(folder, run, file, task, None)
     }
 
     /// [`Self::hand_work`] whose answer comes to the caller, who ends the
@@ -664,11 +732,12 @@ impl Plugins {
     pub fn hand_for_answer(
         &self,
         folder: &str,
+        run: u64,
         file: &File,
         task: impl FnOnce(RequestId, u64) -> WorkerTask,
     ) -> Result<(RequestId, Receiver<WorkerToService>), String> {
         let (send, answer) = mpsc::channel();
-        let id = self.hand_to(folder, file, task, Some(send))?;
+        let id = self.hand_to(folder, run, file, task, Some(send))?;
         Ok((id, answer))
     }
 
@@ -698,6 +767,7 @@ impl Plugins {
     fn hand_to(
         &self,
         folder: &str,
+        run: u64,
         file: &File,
         task: impl FnOnce(RequestId, u64) -> WorkerTask,
         answer_to: Option<Sender<WorkerToService>>,
@@ -706,13 +776,11 @@ impl Plugins {
         let mut entries = self.entries();
         let run = entries
             .get_mut(folder)
+            .filter(|e| self.run_for_work(e) == Some(run))
             .and_then(|e| e.running.as_mut())
             .ok_or_else(gone)?;
-        let number = run
-            .process
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .hand(file)?;
+        let process = || run.process.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = process().hand(file)?;
         let id = self.id();
         if let Some(answer_to) = answer_to {
             self.waiting().insert(id, answer_to);
@@ -722,6 +790,7 @@ impl Plugins {
             .try_send(Out::Msg(ServiceToWorker::Task(task(id, number))));
         if sent.is_err() {
             self.waiting().remove(&id);
+            process().take_back(number);
             return Err("the plugin stopped responding".to_owned());
         }
         run.out.push(id);
@@ -1717,6 +1786,7 @@ fn start(shared: &Shared, folder: &str, how: Start) {
         ping: None,
         last_ping: now,
         out: Vec::new(),
+        loads: Vec::new(),
         still: Duration::ZERO,
         gave_back: false,
         card_closed: l.card_closed,
@@ -1888,6 +1958,8 @@ fn event(shared: &Shared, ev: Event) {
     }
 }
 
+const NOT_ASKED: &str = "it sent work results nobody asked for";
+
 /// One message from a plugin. An error stops it.
 fn message(shared: &Shared, folder: &str, run: u64, msg: WorkerToService) -> Result<(), String> {
     let plugins = &shared.plugins;
@@ -1899,12 +1971,17 @@ fn message(shared: &Shared, folder: &str, run: u64, msg: WorkerToService) -> Res
     let Some(r) = e.running.as_mut().filter(|r| r.run == run) else {
         return Ok(());
     };
-    // A ping is answered beside the work: that is no step.
-    if !matches!(
-        msg,
-        WorkerToService::Pong { .. } | WorkerToService::Hardware(_)
-    ) {
-        r.still = Duration::ZERO;
+    let worker = matches!(&e.desc, Ok(d) if d.kind == PluginKind::Worker);
+    if !r.takes(&msg) {
+        return match msg {
+            WorkerToService::SettingsApplied { .. }
+            | WorkerToService::SearchRows { .. }
+            | WorkerToService::TaskFailed { .. } => Ok(()),
+            _ if !worker => Err(NOT_ASKED.into()),
+            // It goes no further, whatever it was at.
+            WorkerToService::GivenBack { reason, .. } => Err(reason),
+            _ => Ok(()),
+        };
     }
     match msg {
         WorkerToService::Pong { id } => {
@@ -1917,10 +1994,8 @@ fn message(shared: &Shared, folder: &str, run: u64, msg: WorkerToService) -> Res
             if r.settings_id == Some(id) {
                 r.settings_id = None;
             }
-            r.out.retain(|out| *out > id);
         }
         WorkerToService::TaskFailed { id, reason } => {
-            r.out.retain(|out| *out > id);
             if r.settings_id == Some(id) {
                 // With settings it refused it cannot work.
                 shared
@@ -1936,7 +2011,7 @@ fn message(shared: &Shared, folder: &str, run: u64, msg: WorkerToService) -> Res
                     .log
                     .warn(format!("plugin {name}: a search failed: {reason}"));
                 let _ = p.reply.send((folder.to_owned(), Answer::Over));
-            } else if matches!(&e.desc, Ok(d) if d.kind == PluginKind::Worker) {
+            } else if worker {
                 drop(entries);
                 plugins.keep_result(folder, WorkerToService::TaskFailed { id, reason });
             }
@@ -1947,23 +2022,19 @@ fn message(shared: &Shared, folder: &str, run: u64, msg: WorkerToService) -> Res
         | WorkerToService::ModelLoaded { .. }
         | WorkerToService::ModelRefused { .. }
         | WorkerToService::GivenBack { .. }) => {
-            let worker = matches!(&e.desc, Ok(d) if d.kind == PluginKind::Worker);
             if !worker {
-                return Err("it sent work results nobody asked for".into());
+                return Err(NOT_ASKED.into());
             }
-            let (id, done, back) = match &msg {
-                WorkerToService::TextRead(done) => (done.task, true, None),
-                WorkerToService::Tagged(tagged) => (tagged.task, true, None),
-                WorkerToService::ModelLoaded { id } | WorkerToService::ModelRefused { id, .. } => {
-                    (*id, false, None)
-                }
-                WorkerToService::GivenBack { id, reason } => (*id, false, Some(reason.clone())),
-                _ => return Ok(()),
+            let back = match &msg {
+                WorkerToService::GivenBack { reason, .. } => Some(reason.clone()),
+                _ => None,
             };
-            r.out.retain(|out| *out > id);
             r.gave_back = back.is_some();
             // It works: stops on single files do not add up.
-            if done {
+            if matches!(
+                msg,
+                WorkerToService::TextRead(_) | WorkerToService::Tagged(_)
+            ) {
                 e.stops.clear();
             }
             drop(entries);
@@ -1973,9 +2044,6 @@ fn message(shared: &Shared, folder: &str, run: u64, msg: WorkerToService) -> Res
             }
         }
         WorkerToService::SearchRows { id, rows, done } => {
-            if done {
-                r.out.retain(|out| *out > id);
-            }
             if let Some(p) = e.pending.get(&id) {
                 let _ = p
                     .reply
@@ -2401,6 +2469,187 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A program that only notes the numbers of the files it has.
+    #[derive(Clone, Default)]
+    struct Holds(std::sync::Arc<Mutex<Vec<u64>>>);
+
+    impl Process for Holds {
+        fn kill(&mut self) {}
+        fn hand(&mut self, _file: &File) -> Result<u64, String> {
+            let mut files = self.0.lock().unwrap();
+            let number = files.len() as u64 + 1;
+            files.push(number);
+            Ok(number)
+        }
+        fn take_back(&mut self, number: u64) {
+            self.0.lock().unwrap().retain(|n| *n != number);
+        }
+    }
+
+    /// The worker "w" in its first run, with room for one message.
+    fn with_worker() -> (Plugins, Holds, Receiver<Out>) {
+        let none = Path::new("none");
+        let plugins = Plugins::new(none, none, Rights::AsService, PluginTiming::default());
+        let manifest =
+            MANIFEST.replace("\"search\"", "\"worker\"") + "tasks = [\"ocr\"]\nmodels = [\"m\"]\n";
+        let mut e = running(&[], false);
+        e.desc = Ok(description::parse(&manifest).unwrap());
+        let (queue, told) = mpsc::sync_channel(1);
+        let holds = Holds::default();
+        let run = e.running.as_mut().unwrap();
+        run.queue = queue;
+        run.process = Mutex::new(Box::new(holds.clone()));
+        plugins.entries().insert("w".into(), e);
+        (plugins, holds, told)
+    }
+
+    fn ocr(id: RequestId, file: u64) -> WorkerTask {
+        WorkerTask::Ocr {
+            id,
+            image: 1,
+            file,
+            extension: "png".into(),
+        }
+    }
+
+    fn a_file() -> File {
+        File::open(std::env::current_exe().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_file_whose_task_cannot_be_sent_is_closed_in_the_plugin() {
+        let (plugins, holds, told) = with_worker();
+        assert!(plugins.hand_work("w", 1, &a_file(), ocr).is_ok());
+        assert!(plugins.hand_work("w", 1, &a_file(), ocr).is_err(), "full");
+        assert_eq!(*holds.0.lock().unwrap(), [1], "only the one with a task");
+        drop(told);
+        assert!(plugins.hand_for_answer("w", 1, &a_file(), ocr).is_err());
+        assert_eq!(*holds.0.lock().unwrap(), [1]);
+        assert!(!plugins.answer_awaited());
+    }
+
+    #[test]
+    fn files_and_models_go_only_to_the_run_they_are_meant_for() {
+        let (plugins, holds, told) = with_worker();
+        let refused = |run: u64| {
+            assert!(plugins.hand_work("w", run, &a_file(), ocr).is_err());
+            assert!(plugins.hand_for_answer("w", run, &a_file(), ocr).is_err());
+            assert!(
+                plugins
+                    .load_model("w", run, WorkKind::Ocr, "m".into())
+                    .is_none()
+            );
+        };
+        refused(2);
+        // Not one that is off, or has not said that it is ready.
+        plugins.entries().get_mut("w").unwrap().on = false;
+        refused(1);
+        let greeted = |on: bool| {
+            let mut entries = plugins.entries();
+            let e = entries.get_mut("w").unwrap();
+            e.on = true;
+            e.running.as_mut().unwrap().greeted = on;
+        };
+        greeted(false);
+        refused(1);
+        assert!(holds.0.lock().unwrap().is_empty() && told.try_recv().is_err());
+        greeted(true);
+        assert!(plugins.hand_work("w", 1, &a_file(), ocr).is_ok());
+    }
+
+    #[test]
+    fn answers_nobody_asked_for_do_not_count() {
+        let mut e = running(&[], false);
+        let run = e.running.as_mut().unwrap();
+        let answers = |id| {
+            [
+                WorkerToService::TextRead(core_protocol::message::TextRead {
+                    task: id,
+                    image: 1,
+                    model: String::new(),
+                    text: "x".into(),
+                    boxes: Vec::new(),
+                    cut: false,
+                }),
+                WorkerToService::SettingsApplied { id },
+                WorkerToService::SearchRows {
+                    id,
+                    rows: Vec::new(),
+                    done: true,
+                },
+                WorkerToService::ModelLoaded { id },
+                WorkerToService::ModelRefused {
+                    id,
+                    reason: "no".into(),
+                },
+                WorkerToService::TaskFailed {
+                    id,
+                    reason: "no".into(),
+                },
+                WorkerToService::GivenBack {
+                    id,
+                    reason: "no".into(),
+                },
+            ]
+        };
+        let still = Duration::from_secs(9);
+        for msg in answers(3).iter().chain(&answers(RequestId::MAX)) {
+            (run.out, run.still) = (vec![4, 5], still);
+            assert!(!run.takes(msg), "{msg:?}");
+            assert_eq!((&run.out[..], run.still), (&[4, 5][..], still), "{msg:?}");
+        }
+        for msg in &answers(4) {
+            (run.out, run.still) = (vec![4, 5], still);
+            assert!(run.takes(msg), "{msg:?}");
+            assert_eq!((&run.out[..], run.still), (&[5][..], Duration::ZERO));
+            assert!(!run.takes(msg), "only once: {msg:?}");
+        }
+        // More rows of the same search come.
+        let rows = WorkerToService::SearchRows {
+            id: 5,
+            rows: Vec::new(),
+            done: false,
+        };
+        assert!(run.takes(&rows) && run.takes(&rows));
+        run.still = still;
+        assert!(run.takes(&WorkerToService::Pong { id: 9 }));
+        assert_eq!(run.still, still, "a ping is no step");
+        assert!(run.takes(&WorkerToService::Progress));
+        assert_eq!(run.still, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_model_may_take_five_minutes_without_a_step() {
+        let (plugins, _holds, _told) = with_worker();
+        // A file it was asked to read before that.
+        const FILE: RequestId = 0;
+        let out = |e: &mut Entry, ids: Vec<RequestId>| e.running.as_mut().unwrap().out = ids;
+        let id = plugins.load_model("w", 1, WorkKind::Ocr, "m".into());
+        let id = id.unwrap();
+        let mut entries = plugins.entries();
+        let e = entries.get_mut("w").unwrap();
+        out(e, vec![FILE, id]);
+        let (second, minute) = (Duration::from_secs(1), Duration::from_secs(60));
+        let looks = |e: &mut Entry| {
+            e.running.as_mut().unwrap().still = Duration::ZERO;
+            (1..).find(|_| e.stands_still(second, minute))
+        };
+        assert_eq!(looks(e), Some(600), "it is still at the file");
+        out(e, vec![id]);
+        assert_eq!(looks(e), Some(300));
+        // Loaded: other work has its own time again.
+        let run = e.running.as_mut().unwrap();
+        assert!(run.takes(&WorkerToService::ModelLoaded { id }));
+        assert!(run.loads.is_empty());
+        out(e, vec![id + 1]);
+        assert_eq!(looks(e), Some(600));
+        // A plugin that sets less for itself keeps that.
+        out(e, vec![id]);
+        e.running.as_mut().unwrap().loads = vec![id];
+        e.desc.as_mut().unwrap().hung_after_minutes = 2;
+        assert_eq!(looks(e), Some(120));
+    }
+
     struct NoProgram;
 
     impl Process for NoProgram {
@@ -2477,6 +2726,7 @@ mod tests {
             ping: None,
             last_ping: Instant::now(),
             out: vec![1],
+            loads: Vec::new(),
             still: Duration::ZERO,
             gave_back: false,
             card_closed,

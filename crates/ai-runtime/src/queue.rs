@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use core_protocol::health::{FlagChange, HealthConfig, WorkerHealth};
 use core_protocol::images::WorkKind;
 use core_protocol::message::{CategoryScore, ImageId, RequestId, TextBox};
-use media_db::{Image, Line, MediaDb, PassEnd, TagRecord, Task, TextRecord, WorkState};
+use media_db::{Image, Line, MediaDb, Pass, PassEnd, TagRecord, Task, TextRecord, WorkState};
 
 /// The kinds of work a worker can be given.
 pub const KINDS: [WorkKind; 3] = [WorkKind::Ocr, WorkKind::Tag, WorkKind::Text];
@@ -106,10 +106,10 @@ pub trait Workers {
     fn run(&self, worker: &str) -> Option<u64>;
     /// How this run of a worker ended.
     fn end(&self, worker: &str, run: u64) -> End;
-    /// Asks a worker to load a model file.
-    fn load(&mut self, worker: &str, kind: WorkKind, model: &str) -> Option<RequestId>;
-    /// Opens an image and hands it to a worker.
-    fn work(&mut self, worker: &str, kind: WorkKind, image: ImageId, path: &str) -> Sent;
+    /// Asks this run of a worker to load a model file.
+    fn load(&mut self, worker: &str, run: u64, kind: WorkKind, model: &str) -> Option<RequestId>;
+    /// Opens an image and hands it to this run of a worker, and to no other.
+    fn work(&mut self, worker: &str, run: u64, kind: WorkKind, image: ImageId, path: &str) -> Sent;
 }
 
 /// A worker's answer.
@@ -207,6 +207,57 @@ pub struct Found {
     pub changing: Vec<String>,
 }
 
+/// Compares these files with what the store has; [`Queue::store`] stores
+/// what is found. Needs no queue, so none is held meanwhile. With `places`,
+/// the drives and folders of the index, what is in none of them is gone too.
+/// `left` is what [`Queue::left_out`] says.
+pub fn compare<'a>(
+    db: &'a MediaDb,
+    found: &Found,
+    places: Option<Vec<String>>,
+    left: Vec<Task>,
+) -> media_db::Result<Pass<'a>> {
+    let mut pass = db.pass();
+    if let Some(places) = places {
+        pass.only_in(places);
+    }
+    for task in left {
+        pass.leave(task);
+    }
+    for path in &found.changing {
+        pass.wait(path)?;
+    }
+    let images = found.images.iter().map(|image| (image, false));
+    let documents = found.documents.iter().map(|image| (image, true));
+    for (image, document) in images.chain(documents) {
+        let seen = match document {
+            true => pass.see_document(image),
+            false => pass.see(image),
+        };
+        match seen {
+            // A path over the limit: only this file is left out.
+            Ok(()) | Err(media_db::Error::Refused(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(pass)
+}
+
+/// The files counted as only online.
+pub fn online_only(db: &MediaDb) -> Vec<Online> {
+    let mut out = Vec::new();
+    for kind in KINDS {
+        let ids = db.in_state(task_of(kind), WorkState::OnlineOnly);
+        for image in ids.unwrap_or_default() {
+            if let Ok(Some(found)) = db.image(image) {
+                let path = found.path;
+                out.push(Online { kind, image, path });
+            }
+        }
+    }
+    out
+}
+
 pub struct Queue {
     db: Arc<MediaDb>,
     config: HealthConfig,
@@ -256,45 +307,25 @@ impl Queue {
         }
     }
 
-    /// Tells the store which files the folders worked on hold now. With
-    /// `places`, the drives and folders of the index, what is in none of
-    /// them is gone too. Files of a kind no worker is picked for stay as
-    /// they are.
-    pub fn pass(
-        &mut self,
-        found: &Found,
-        folders: &[String],
-        places: Option<Vec<String>>,
-    ) -> media_db::Result<PassEnd> {
-        self.held.clear();
-        self.search_again();
-        let mut pass = self.db.pass();
-        if let Some(places) = places {
-            pass.only_in(places);
-        }
+    /// The files that no worker is picked for: a pass leaves them as they
+    /// are.
+    pub fn left_out(&self) -> Vec<Task> {
         let picked = |kind| self.pick(kind).is_some();
+        let mut left = Vec::new();
         if !picked(WorkKind::Ocr) && !picked(WorkKind::Tag) {
-            pass.leave(Task::Ocr);
+            left.push(Task::Ocr);
         }
         if !picked(WorkKind::Text) {
-            pass.leave(Task::Text);
+            left.push(Task::Text);
         }
-        for path in &found.changing {
-            pass.wait(path)?;
-        }
-        let images = found.images.iter().map(|image| (image, false));
-        let documents = found.documents.iter().map(|image| (image, true));
-        for (image, document) in images.chain(documents) {
-            let seen = match document {
-                true => pass.see_document(image),
-                false => pass.see(image),
-            };
-            match seen {
-                // A path over the limit: only this file is left out.
-                Ok(()) | Err(media_db::Error::Refused(_)) => {}
-                Err(e) => return Err(e),
-            }
-        }
+        left
+    }
+
+    /// Stores what [`compare`] found in the folders worked on. Files that
+    /// could not be opened are tried again.
+    pub fn store(&mut self, pass: Pass, folders: &[String]) -> media_db::Result<PassEnd> {
+        self.held.clear();
+        self.search_again();
         pass.finish(Some(folders))
     }
 
@@ -416,21 +447,6 @@ impl Queue {
         finished.len() as f32
     }
 
-    /// The files counted as only online.
-    pub fn online_only(&self) -> Vec<Online> {
-        let mut out = Vec::new();
-        for kind in KINDS {
-            let ids = self.db.in_state(task_of(kind), WorkState::OnlineOnly);
-            for image in ids.unwrap_or_default() {
-                if let Ok(Some(found)) = self.db.image(image) {
-                    let path = found.path;
-                    out.push(Online { kind, image, path });
-                }
-            }
-        }
-        out
-    }
-
     /// These files are on the disk now: they wait again.
     pub fn on_disk(&mut self, files: &[Online]) {
         for file in files {
@@ -508,7 +524,7 @@ impl Queue {
                 slot.model = Model::Loaded(wanted);
                 continue;
             }
-            slot.model = match workers.load(&pick.worker, kind, &pick.model) {
+            slot.model = match workers.load(&pick.worker, run, kind, &pick.model) {
                 Some(id) => Model::Loading(wanted, id),
                 None => Model::None,
             };
@@ -550,7 +566,7 @@ impl Queue {
                 let Some(found) = self.db.image(image)? else {
                     continue;
                 };
-                match workers.work(&loaded.worker, kind, image, &found.path) {
+                match workers.work(&loaded.worker, loaded.run, kind, image, &found.path) {
                     Sent::Id(id) => {
                         let long =
                             is_pdf(&found.path) || (kind == WorkKind::Text && found.size > LARGE);

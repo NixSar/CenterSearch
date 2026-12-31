@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- A plugin that stands still while it loads its AI model is started again after
+  5 minutes instead of 10.
+- Searching by text, previews and Settings no longer wait while the files are
+  compared with the stored text.
+- A file no longer counts as failed once when its plugin is started again at
+  that moment.
+- Windows: a file no longer stays open in a plugin that did not get its task.
+
 ## 1.1.0
 
 - Deleted text and an earlier password or key file no longer stay in the file

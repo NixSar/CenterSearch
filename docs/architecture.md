@@ -557,7 +557,9 @@ checks every message, answers pings and sends the rows.
   loaded, a file or a search finished, and what it reports itself within a long
   file (`WorkerToService::Progress`, in the SDK `Work::step()`). One with work
   and no step for 10 minutes, or for the `hung_after_minutes` of its manifest, is
-  ended and started again; it is never disabled for that. The time is added up
+  ended and started again; it is never disabled for that. While it loads its
+  model it is 5 minutes, or less if the manifest says so. An answer to something
+  it was not asked, or has answered already, is dropped and is no step. The time is added up
   from one look of the service to the next, a few seconds at most each, so the
   computer's sleep does not count. A search shows first rows that come within 2
   seconds and all within 10, else it goes on without the plugin, which is told
@@ -843,7 +845,10 @@ count (`folders.rs`), opening one safely (`hand.rs`) and the queue
   minutes, and shown to media-db as one pass. A file the index knows that
   is outside the scope loses what was read from it. A folder whose drive
   is not in the index, is being scanned or has no entries yet is left out of the pass, so nothing read from it is
-  taken as gone; the pass is then made again after 30 seconds.
+  taken as gone; the pass is then made again after 30 seconds. While the files
+  are taken from the index and compared with media-db, searches, previews and
+  Settings go on; they wait while the result is stored. A pass during which
+  the store is locked, closed or emptied is dropped and made again.
 - Handing an image over: the service checks the path is inside an added
   folder, walks every part below that folder and refuses links (Windows:
   reparse points), opens the file read-only without following a link,
@@ -856,7 +861,9 @@ count (`folders.rs`), opening one safely (`hand.rs`) and the queue
   goes to the worker: on Windows its handle is copied into the worker's
   process; on Linux it is sent over a socket pair made when the worker
   starts (`--files-socket=N`). The task carries the file's number and its
-  extension, never a path.
+  extension, never a path. A file or a model goes only to the run of the worker
+  it is meant for. When the task cannot be sent, the service closes the
+  file in the worker on Windows; on Linux the worker drops it.
 - A file that cannot be opened (`Refused` in `hand.rs`): one the system refuses
   is counted as without access; one that is gone is counted nowhere; one in use
   by another program waits for the next pass; any other failed. A file that is

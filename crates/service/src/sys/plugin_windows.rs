@@ -13,8 +13,9 @@ use std::ptr::{null, null_mut};
 
 use core_protocol::message::NetworkAccess;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS, GetLastError,
-    HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+    CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle,
+    ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree,
+    SetHandleInformation,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT,
@@ -378,6 +379,10 @@ impl Process for Plugin {
     fn hand(&mut self, file: &File) -> Result<u64, String> {
         copy_into(self.process.0, file)
     }
+
+    fn take_back(&mut self, number: u64) {
+        close_in(self.process.0, number);
+    }
 }
 
 /// Copies an open file's handle into another process, with the access the
@@ -401,6 +406,28 @@ fn copy_into(process: HANDLE, file: &File) -> Result<u64, String> {
         return Err(last_error("handing the image over"));
     }
     Ok(theirs as usize as u64)
+}
+
+/// Closes a handle that [`copy_into`] made in another process.
+fn close_in(process: HANDLE, theirs: u64) {
+    // SAFETY: the process handle is open; the handle closed is one of that
+    // process, and with no target nothing is made here.
+    unsafe {
+        DuplicateHandle(
+            process,
+            theirs as usize as HANDLE,
+            null_mut(),
+            null_mut(),
+            0,
+            0,
+            DUPLICATE_CLOSE_SOURCE,
+        );
+    }
+}
+
+/// [`close_in`] for a plugin started as the service itself.
+pub(crate) fn take_back_from_child(child: &std::process::Child, number: u64) {
+    close_in(child.as_raw_handle() as HANDLE, number);
 }
 
 /// [`copy_into`] for a plugin started as the service itself.
@@ -908,6 +935,24 @@ pub(crate) fn network_enforced(_network: NetworkAccess) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_taken_back_is_open_no_longer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("cs-taken-back-{}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        // Shared with nobody: it opens again only once it is closed.
+        let alone = || File::options().read(true).share_mode(0).open(&path);
+        let file = alone().unwrap();
+        // SAFETY: plain call.
+        let here = unsafe { GetCurrentProcess() };
+        let theirs = copy_into(here, &file).unwrap();
+        drop(file);
+        assert!(alone().is_err(), "the copy holds it");
+        close_in(here, theirs);
+        drop(alone().unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn entries(block: &[u16]) -> Vec<String> {
         block

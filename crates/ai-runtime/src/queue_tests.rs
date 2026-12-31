@@ -43,13 +43,15 @@ impl Workers for Fake {
             _ => End::Crashed,
         }
     }
-    fn load(&mut self, worker: &str, kind: WorkKind, model: &str) -> Option<RequestId> {
+    fn load(&mut self, worker: &str, run: u64, kind: WorkKind, model: &str) -> Option<RequestId> {
+        assert_eq!(self.run(worker), Some(run));
         self.next += 1;
         self.loads
             .push((self.next, worker.into(), kind, model.into()));
         Some(self.next)
     }
-    fn work(&mut self, _worker: &str, kind: WorkKind, image: ImageId, path: &str) -> Sent {
+    fn work(&mut self, worker: &str, run: u64, kind: WorkKind, image: ImageId, path: &str) -> Sent {
+        assert_eq!(self.run(worker), Some(run));
         if self.refuse.contains(path) {
             return Sent::Refused("too large".into());
         }
@@ -72,6 +74,20 @@ impl Workers for Fake {
         self.next += 1;
         self.sent.push((self.next, kind, image, path.into()));
         Sent::Id(self.next)
+    }
+}
+
+impl Queue {
+    /// Compares the files with the store and stores what was found.
+    fn pass(
+        &mut self,
+        found: &Found,
+        folders: &[String],
+        places: Option<Vec<String>>,
+    ) -> media_db::Result<PassEnd> {
+        let db = Arc::clone(&self.db);
+        let pass = compare(&db, found, places, self.left_out())?;
+        self.store(pass, folders)
     }
 }
 
@@ -178,6 +194,30 @@ fn new_changed_moved_and_gone_images_are_told_to_the_store() {
     );
     assert_eq!(db.counts().unwrap().images, 2);
     assert!(db.id_of("/photos/b.png").unwrap().is_none());
+}
+
+#[test]
+fn work_goes_on_while_files_are_compared_with_the_store() {
+    let (mut queue, mut fake, db, now) = ready(2);
+    let there = [image("/photos/0.png"), image("/photos/2.png")];
+    let pass = compare(&db, &found(&there), None, queue.left_out()).unwrap();
+    queue.step(now, &mut fake);
+    let (id, _, read, _) = fake.sent[0].clone();
+    queue.answer("w", id, text("hello"), now);
+    let end = queue.store(pass, &folders()).unwrap();
+    assert_eq!((end.added, end.changed, end.removed), (1, 0, 1));
+    assert_eq!(db.text(read).unwrap().unwrap().text, "hello");
+    queue.step(now, &mut fake);
+    assert_eq!(fake.sent[1].3, "/photos/2.png");
+}
+
+#[test]
+fn a_store_locked_while_files_are_compared_takes_nothing() {
+    let (mut queue, _, db, _) = ready(1);
+    let pass = compare(&db, &found(&[]), None, queue.left_out()).unwrap();
+    db.lock();
+    let end = queue.store(pass, &folders());
+    assert!(matches!(end, Err(media_db::Error::Locked)));
 }
 
 #[test]
@@ -351,7 +391,7 @@ fn files_that_are_not_opened_are_told_apart_and_none_has_failed() {
     queue.answer("w", fake.sent[1].0, text("t"), now);
 
     // On the disk now.
-    let online = queue.online_only();
+    let online = online_only(&db);
     let paths: Vec<&str> = online.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, ["/photos/2.png"]);
     fake.online.clear();
