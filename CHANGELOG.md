@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Settings > About downloads the installer of a new version, checks it and
+  opens it. Nothing is installed until you start it in the installer.
 - A plugin that stands still while it loads its AI model is started again after
   5 minutes instead of 10.
 - Searching by text, previews and Settings no longer wait while the files are

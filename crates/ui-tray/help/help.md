@@ -271,6 +271,7 @@ Add your own commands to the menu of the results, up to 10.
 
 ## About
 - **Check now**: asks GitHub for the number of the latest version. Nothing about you or your files is sent.
+- **Download and open installer**: is there when a newer version is found. Downloads its installer from GitHub, checks it and opens it. Nothing is installed until you start it there.
 - **Check for updates when CenterSearch starts**: does the same by itself and tells you above the results when there is a newer version. Off unless you turn it on.
 - **Installation**: whether CenterSearch is installed with administrator rights or with user rights. To change it, run the installer again. See **Installation**.
 - **Your data**: where the index, the stored text, the log and your settings are kept.

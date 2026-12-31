@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui;
+use ui_tray::update_download::{self, Download, Ended, Failed};
 use ui_tray::updates::{self, Found};
 use ui_tray::window_file::WindowFile;
 use ui_tray::{folders, icon, say};
@@ -94,6 +95,9 @@ pub(crate) struct Updates {
     /// What the last check since the start gave.
     found: Option<Found>,
     coming: Option<Receiver<Found>>,
+    /// The installer of the newest version on its way.
+    download: Option<Download>,
+    download_failed: Option<Failed>,
 }
 
 impl Updates {
@@ -111,6 +115,7 @@ impl Updates {
         if self.coming.is_some() {
             return;
         }
+        self.download_failed = None;
         let (tell, coming) = mpsc::channel();
         let ctx = ctx.clone();
         let started = std::thread::Builder::new()
@@ -125,8 +130,37 @@ impl Updates {
         }
     }
 
-    /// Takes what a check gave. Called each frame.
+    /// Whether the installer of the newest version can be downloaded.
+    fn offered(&self) -> bool {
+        self.coming.is_none()
+            && self.download.is_none()
+            && !matches!(self.found, Some(Found::NoCurl | Found::Failed(_)))
+            && updates::is_newer(&self.newest)
+            && update_download::installer(&self.newest).is_some()
+    }
+
+    fn start_download(&mut self, ctx: &egui::Context) {
+        self.download_failed = None;
+        if updates::curl().is_none() {
+            self.found = Some(Found::NoCurl);
+            return;
+        }
+        let ctx = ctx.clone();
+        match Download::start(&self.newest, move || ctx.request_repaint()) {
+            Ok(download) => self.download = Some(download),
+            Err(_) => self.download_failed = Some(Failed::Download),
+        }
+    }
+
+    /// Takes what a check gave and how a download ended. Called each frame.
     pub fn take(&mut self) {
+        if let Some(ended) = self.download.as_ref().and_then(Download::ended) {
+            self.download = None;
+            self.download_failed = match ended {
+                Ended::Failed(why) => Some(why),
+                Ended::Opened | Ended::Cancelled => None,
+            };
+        }
         let Some(coming) = &self.coming else {
             return;
         };
@@ -238,7 +272,19 @@ impl Window {
 
     fn updates_group(&mut self, ui: &mut egui::Ui) {
         let checking = self.updates.coming.is_some();
+        let offered = self.updates.offered();
         line(ui, |ui| {
+            if let Some(download) = &self.updates.download {
+                ui.label(format!(
+                    "Downloading CenterSearch {}: {}%",
+                    download.version,
+                    download.percent()
+                ));
+                if ui.button("Cancel").clicked() {
+                    download.cancel();
+                }
+                return;
+            }
             match &self.updates.found {
                 _ if checking => {
                     ui.label("Checking…");
@@ -267,16 +313,22 @@ impl Window {
                     ui.label("Not checked since CenterSearch started.");
                 }
             }
-            let asks = ui.add_enabled_ui(!checking, |ui| self.button(ui, ABOUT, "Check now"));
-            if asks.inner.clicked() {
-                self.updates.check(ui.ctx());
-            }
-            let page = matches!(self.updates.found, Some(Found::NoCurl | Found::Failed(_)))
-                || updates::is_newer(&self.updates.newest);
-            if page && !checking {
-                self.web(ui, "Open download page", updates::DOWNLOAD);
+            if !offered {
+                self.check_now(ui);
+            } else if self
+                .button(ui, ABOUT, "Download and open installer")
+                .clicked()
+            {
+                self.updates.start_download(ui.ctx());
             }
         });
+        // In a narrow window there is no room for it beside the other button.
+        if offered {
+            line(ui, |ui| self.check_now(ui));
+        }
+        if let Some(why) = self.updates.download_failed {
+            say::error(ui, why.text());
+        }
         if !checking && self.updates.found == Some(Found::NoCurl) {
             say::explanation(ui, "Install curl, then check again.");
         }
@@ -291,6 +343,20 @@ impl Window {
             "Asks GitHub for the number of the latest version. Nothing about you or your files is \
              sent.",
         );
+    }
+
+    /// "Check now", and the download page where it helps.
+    fn check_now(&mut self, ui: &mut egui::Ui) {
+        let checking = self.updates.coming.is_some();
+        let asks = ui.add_enabled_ui(!checking, |ui| self.button(ui, ABOUT, "Check now"));
+        if asks.inner.clicked() {
+            self.updates.check(ui.ctx());
+        }
+        let page = matches!(self.updates.found, Some(Found::NoCurl | Found::Failed(_)))
+            || updates::is_newer(&self.updates.newest);
+        if page && !checking {
+            self.web(ui, "Open download page", updates::DOWNLOAD);
+        }
     }
 
     fn data_group(&mut self, ui: &mut egui::Ui) {
@@ -395,6 +461,29 @@ mod tests {
         updates.take();
         assert_eq!(updates.found, Some(Found::NoCurl));
         assert_eq!(updates.newest, "1.2.3");
+    }
+
+    #[test]
+    fn the_installer_is_offered_for_a_newer_version_only() {
+        let mut updates = Updates {
+            newest: "999.0.0".into(),
+            ..Updates::default()
+        };
+        assert!(updates.offered(), "found before the start");
+        updates.found = Some(Found::Version("999.0.0".into()));
+        assert!(updates.offered());
+        for found in [Found::NoCurl, Found::Failed("why".into())] {
+            updates.found = Some(found);
+            assert!(!updates.offered());
+        }
+        updates.found = None;
+        updates.coming = Some(mpsc::channel().1);
+        assert!(!updates.offered(), "while it checks");
+        updates.coming = None;
+        for newest in [updates::VERSION, "1.0.0", ""] {
+            updates.newest = newest.into();
+            assert!(!updates.offered(), "{newest}");
+        }
     }
 
     #[test]

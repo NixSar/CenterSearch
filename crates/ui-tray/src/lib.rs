@@ -53,6 +53,7 @@ pub mod shortcut;
 pub mod single;
 pub mod sound;
 pub mod unfinished;
+pub mod update_download;
 pub mod updates;
 pub mod user_file;
 pub mod window_file;

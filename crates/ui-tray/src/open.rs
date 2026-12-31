@@ -16,6 +16,15 @@ pub fn show_in_folder(path: PathBuf, done: impl FnOnce(io::Result<()>) + Send + 
     imp::show_in_folder(path, Box::new(done));
 }
 
+/// Runs a program that opens a window and calls `done` like [`start`].
+#[cfg(not(windows))]
+pub(crate) fn run(
+    command: &mut std::process::Command,
+    done: impl FnOnce(io::Result<()>) + Send + 'static,
+) {
+    imp::run(command, Box::new(done));
+}
+
 type Done = Box<dyn FnOnce(io::Result<()>) + Send>;
 
 #[cfg(windows)]
@@ -198,7 +207,7 @@ mod imp {
 
     /// Does not wait for the program: a thread does, which tells the
     /// outcome and leaves no finished process behind.
-    fn run(command: &mut std::process::Command, done: Done) {
+    pub(super) fn run(command: &mut std::process::Command, done: Done) {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => return done(Err(e)),

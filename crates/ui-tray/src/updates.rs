@@ -25,7 +25,7 @@ pub enum Found {
 
 /// `curl` where the system keeps it, never one found through the search
 /// path.
-fn curl() -> Option<PathBuf> {
+pub fn curl() -> Option<PathBuf> {
     #[cfg(windows)]
     let program = crate::folders::windows_folder()
         .ok()?
@@ -48,12 +48,7 @@ fn ask(mut curl: Command) -> Found {
         .args(["--max-time", "20", "--output", nowhere])
         .args(["--write-out", "%{redirect_url}", DOWNLOAD])
         .stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        curl.creation_flags(CREATE_NO_WINDOW);
-    }
+    without_console(&mut curl);
     match curl.output() {
         Ok(out) if out.status.success() => version_in(&String::from_utf8_lossy(&out.stdout))
             .map_or_else(
@@ -67,6 +62,18 @@ fn ask(mut curl: Command) -> Found {
         }
         Err(e) => Found::Failed(e.to_string()),
     }
+}
+
+/// Windows opens no console window for the program.
+pub(crate) fn without_console(program: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        program.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = program;
 }
 
 /// The version in the address of a release: `…/releases/tag/v1.2.3`.

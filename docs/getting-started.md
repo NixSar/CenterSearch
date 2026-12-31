@@ -77,7 +77,10 @@ installed for the whole computer, is replaced.
 
 Settings > About checks for a new version when you click "Check now", and at
 each start if you turn that on; nothing about you or your files is sent.
-Install the new version over the old one, with the same choice.
+"Download and open installer" then downloads the installer from GitHub, checks
+it and opens it; nothing is installed until you start it there. You can also
+download it yourself. Install the new version over the old one, with the same
+choice.
 The index, the text read from your
 files, and your settings are kept. What a new version stores in another way is
 changed by itself after the first start; an older version cannot open it then.

@@ -417,6 +417,13 @@ ends that process.
   system's `curl` asks GitHub where the address of the latest release leads,
   and the version is read from that address. Nothing else is asked or sent.
   This is the only time a program of CenterSearch goes online by itself.
+  "Download and open installer" (`update_download.rs`) gets the release's
+  `SHA256SUMS.txt` and the installer for this system with the same `curl`, over
+  HTTPS only, into the account's temp folder (Linux: `~/.cache/centersearch`).
+  A file whose checksum is not the one in the list is deleted. The installer
+  is opened without options, so the user decides in it; on Linux the package is
+  unpacked and `centersearch-setup --window` runs in a scope of its own, as it
+  closes CenterSearch. The next start deletes what was installed.
 - Search: files on disconnected drives (`window.toml`), the search history
   and the saved searches.
 - Plugins: the encryption of the stored text; every plugin found in the plugins

@@ -12,7 +12,7 @@ pub fn user_settings() -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-pub use imp::windows_folder;
+pub use imp::{user_temp, windows_folder};
 
 #[cfg(not(windows))]
 pub use imp::home;
@@ -28,8 +28,15 @@ mod imp {
 
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{
-        FOLDERID_RoamingAppData, FOLDERID_Windows, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        FOLDERID_LocalAppData, FOLDERID_RoamingAppData, FOLDERID_Windows, KF_FLAG_DEFAULT,
+        SHGetKnownFolderPath,
     };
+
+    /// The account's own temporary folder, which no other account can write
+    /// to: `%LOCALAPPDATA%\Temp`, whatever `TEMP` says.
+    pub fn user_temp() -> io::Result<PathBuf> {
+        Ok(known_folder(&FOLDERID_LocalAppData)?.join("Temp"))
+    }
 
     pub fn user_settings() -> io::Result<PathBuf> {
         Ok(known_folder(&FOLDERID_RoamingAppData)?.join("CenterSearch"))

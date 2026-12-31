@@ -282,8 +282,11 @@ fn main() -> eframe::Result<()> {
                 model.show_settings(true);
             }
             let mut updates = settings_page::Updates::new(&file);
-            if args.first && updates.at_start {
-                updates.check(&cc.egui_ctx);
+            if args.first {
+                ui_tray::update_download::clear_installed();
+                if updates.at_start {
+                    updates.check(&cc.egui_ctx);
+                }
             }
             Ok(Box::new(Window {
                 updates,
