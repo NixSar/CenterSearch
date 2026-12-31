@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.2
 
 - The Up key stops at the first result. It no longer goes on into the search box
   and the search history.
