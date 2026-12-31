@@ -23,8 +23,9 @@ A keyboard shortcut of your choice (Ctrl+Alt+S by default) opens it and sends it
 back to the tray. As you type, it finds files and folders by name. Turn on the
 included Documents and OCR plugins, and it also searches the text inside your
 documents and, with the help of local AI, inside your images. The AI is
-PaddleOCR, which runs on your GPU, NPU or CPU. All three are perfectly usable on
-most systems, but the speed varies, and the GPU is the fastest.
+PaddleOCR, which runs on your GPU, NPU (on Snapdragon X1 and X2 only) or CPU.
+All three are perfectly usable on most systems, but the speed varies, and the
+GPU is the fastest.
 
 You can open and copy files from paired computers.
 
