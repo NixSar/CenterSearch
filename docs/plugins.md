@@ -101,10 +101,12 @@ each finished file, page of a long document, model or search is a step. When no
 step comes for 10 minutes, or the time the plugin sets itself, it is ended and
 started again; while it loads its model, after 5 minutes at most. The file it stood still on comes after the others; the third
 time it stays failed. A plugin is not disabled for this. The time the computer
-sleeps does not count.
+sleeps does not count. Steps within one file or search count up to 100,000;
+after that only its result does.
 
-A plugin whose program ends by itself is started again too. Three such ends
-within 10 minutes disable it.
+A plugin whose program ends by itself is started again too, and so is one that
+sends an answer that does not fit what it was asked for. Three such ends within
+10 minutes disable it.
 
 ## Files to read
 

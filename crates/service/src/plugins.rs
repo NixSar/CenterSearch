@@ -102,6 +102,10 @@ const LONGEST_GAP: Duration = Duration::from_secs(5);
 const SYNC_EVERY: Duration = Duration::from_secs(2);
 /// Minutes a plugin may stand still while it loads its model, at most.
 const LOAD_MINUTES: u32 = 5;
+/// Steps that keep a plugin going within one thing it was asked for, at
+/// most. The most real work reports is about 24,000: 2,000 pages with 12
+/// each.
+const MAX_STEPS: u32 = 100_000;
 
 /// How a plugin program is started: with few rights (a release), or as
 /// the service itself (tests on the host).
@@ -322,6 +326,17 @@ enum Out {
     Msg(ServiceToWorker),
 }
 
+/// What a plugin was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Settings,
+    Model,
+    Search,
+    /// The text of an image or a document.
+    Text,
+    Tags,
+}
+
 struct Running {
     run: u64,
     queue: SyncSender<Out>,
@@ -332,11 +347,11 @@ struct Running {
     last_ping: Instant,
     /// What it was asked for and has not answered. It does one thing after
     /// the other: an answer says that all before it is over too.
-    out: Vec<RequestId>,
-    /// Those of them that are models to load.
-    loads: Vec<RequestId>,
+    out: Vec<(RequestId, Request)>,
     /// How long it has had work since its last step.
     still: Duration,
+    /// Its steps since it last ended something it was asked for.
+    steps: u32,
     /// It gave an image back: its end is no crash on that image.
     gave_back: bool,
     /// It runs where the system gives it no GPU or NPU.
@@ -346,38 +361,50 @@ struct Running {
 impl Running {
     /// Whether a message is one to act on: an answer is only while the plugin
     /// was asked for it and has not given it. One that ends what it was asked
-    /// is noted. A message that comes with the work is a step.
-    fn takes(&mut self, msg: &WorkerToService) -> bool {
-        let answer = match msg {
-            WorkerToService::TextRead(done) => Some((done.task, true)),
-            WorkerToService::Tagged(tagged) => Some((tagged.task, true)),
-            WorkerToService::SearchRows { id, done, .. } => Some((*id, *done)),
-            WorkerToService::SettingsApplied { id }
-            | WorkerToService::ModelLoaded { id }
-            | WorkerToService::ModelRefused { id, .. }
-            | WorkerToService::GivenBack { id, .. }
-            | WorkerToService::TaskFailed { id, .. } => Some((*id, true)),
-            WorkerToService::Pong { .. }
-            | WorkerToService::Progress
-            | WorkerToService::Hardware(_) => None,
+    /// is noted. A message that comes with the work is a step. An answer that
+    /// is none to what was asked under its number is an error.
+    fn takes(&mut self, msg: &WorkerToService) -> Result<bool, &'static str> {
+        use Request::{Model, Search, Settings, Tags, Text};
+        let (id, ends, fits): (_, _, &[Request]) = match msg {
+            WorkerToService::TextRead(done) => (done.task, true, &[Text]),
+            WorkerToService::Tagged(tagged) => (tagged.task, true, &[Tags]),
+            WorkerToService::SearchRows { id, done, .. } => (*id, *done, &[Search]),
+            WorkerToService::SettingsApplied { id } => (*id, true, &[Settings]),
+            WorkerToService::ModelLoaded { id } | WorkerToService::ModelRefused { id, .. } => {
+                (*id, true, &[Model])
+            }
+            WorkerToService::GivenBack { id, .. } => (*id, true, &[Text, Tags]),
+            WorkerToService::TaskFailed { id, .. } => (*id, true, &[Settings, Search, Text, Tags]),
+            WorkerToService::Progress => {
+                self.step();
+                return Ok(true);
+            }
+            // A ping is answered beside the work: that is no step.
+            WorkerToService::Pong { .. } | WorkerToService::Hardware(_) => return Ok(true),
         };
-        if let Some((id, ends)) = answer {
-            if !self.out.contains(&id) {
-                return false;
-            }
-            if ends {
-                self.out.retain(|out| *out > id);
-                self.loads.retain(|load| *load > id);
-            }
+        let Some((_, asked)) = self.out.iter().find(|(out, _)| *out == id) else {
+            return Ok(false);
+        };
+        if !fits.contains(asked) {
+            return Err(NOT_ASKED);
         }
-        // A ping is answered beside the work: that is no step.
-        if !matches!(
-            msg,
-            WorkerToService::Pong { .. } | WorkerToService::Hardware(_)
-        ) {
+        if ends {
+            self.out.retain(|(out, _)| *out > id);
+            self.still = Duration::ZERO;
+            self.steps = 0;
+        } else {
+            self.step();
+        }
+        Ok(true)
+    }
+
+    /// A step within the work: it goes on, unless it reports them without
+    /// end.
+    fn step(&mut self) {
+        if !self.out.is_empty() && self.steps < MAX_STEPS {
+            self.steps += 1;
             self.still = Duration::ZERO;
         }
-        true
     }
 }
 
@@ -580,7 +607,7 @@ impl Entry {
         }
         run.still += gap.min(LONGEST_GAP);
         // What it was asked first is what it does now.
-        let loads = run.out.first().is_some_and(|id| run.loads.contains(id));
+        let loads = matches!(run.out.first(), Some((_, Request::Model)));
         let minutes = if loads {
             minutes.min(LOAD_MINUTES)
         } else {
@@ -711,8 +738,7 @@ impl Plugins {
         let id = self.id();
         let msg = ServiceToWorker::LoadModel { id, task, path };
         run.queue.try_send(Out::Msg(msg)).ok()?;
-        run.out.push(id);
-        run.loads.push(id);
+        run.out.push((id, Request::Model));
         Some(id)
     }
 
@@ -785,15 +811,18 @@ impl Plugins {
         if let Some(answer_to) = answer_to {
             self.waiting().insert(id, answer_to);
         }
-        let sent = run
-            .queue
-            .try_send(Out::Msg(ServiceToWorker::Task(task(id, number))));
+        let task = task(id, number);
+        let request = match task {
+            WorkerTask::Ocr { .. } | WorkerTask::Text { .. } => Request::Text,
+            WorkerTask::Tag { .. } => Request::Tags,
+        };
+        let sent = run.queue.try_send(Out::Msg(ServiceToWorker::Task(task)));
         if sent.is_err() {
             self.waiting().remove(&id);
             process().take_back(number);
             return Err("the plugin stopped responding".to_owned());
         }
-        run.out.push(id);
+        run.out.push((id, request));
         Ok(id)
     }
 
@@ -1202,7 +1231,7 @@ impl Plugins {
             if run.queue.try_send(Out::Msg(msg)).is_err() {
                 continue;
             }
-            run.out.push(id);
+            run.out.push((id, Request::Search));
             e.pending.insert(
                 id,
                 Pending {
@@ -1622,7 +1651,7 @@ fn send_settings(plugins: &Plugins, e: &mut Entry) {
     let msg = Out::Msg(ServiceToWorker::Settings { id, values });
     if r.queue.try_send(msg).is_ok() {
         r.settings_id = Some(id);
-        r.out.push(id);
+        r.out.push((id, Request::Settings));
     }
 }
 
@@ -1786,8 +1815,8 @@ fn start(shared: &Shared, folder: &str, how: Start) {
         ping: None,
         last_ping: now,
         out: Vec::new(),
-        loads: Vec::new(),
         still: Duration::ZERO,
+        steps: 0,
         gave_back: false,
         card_closed: l.card_closed,
     });
@@ -1941,7 +1970,7 @@ fn event(shared: &Shared, ev: Event) {
             r.greeted = true;
             r.still = Duration::ZERO;
             r.settings_id = Some(id);
-            r.out.push(id);
+            r.out.push((id, Request::Settings));
             r.last_ping = Instant::now();
             e.launch_wait = plugins.timing.restart_first;
             e.not_launched.clear();
@@ -1949,8 +1978,10 @@ fn event(shared: &Shared, ev: Event) {
             shared.log.info(format!("plugin {name} started"));
         }
         Event::Message { folder, run, msg } => {
-            if let Err(why) = message(shared, &folder, run, msg) {
-                stopped(shared, &folder, run, &why);
+            match message(plugins, &shared.log, &folder, run, msg) {
+                Ok(None) => {}
+                Ok(Some(notice)) => shared.broadcast(&notice),
+                Err(why) => stopped(shared, &folder, run, &why),
             }
         }
         Event::Ended { folder, run, why } => stopped(shared, &folder, run, &why),
@@ -1960,27 +1991,33 @@ fn event(shared: &Shared, ev: Event) {
 
 const NOT_ASKED: &str = "it sent work results nobody asked for";
 
-/// One message from a plugin. An error stops it.
-fn message(shared: &Shared, folder: &str, run: u64, msg: WorkerToService) -> Result<(), String> {
-    let plugins = &shared.plugins;
+/// One message from a plugin; gives what the windows are told of it. An error
+/// stops the plugin.
+fn message(
+    plugins: &Plugins,
+    log: &crate::Log,
+    folder: &str,
+    run: u64,
+    msg: WorkerToService,
+) -> Result<Option<Notice>, String> {
     let mut entries = plugins.entries();
     let Some(e) = entries.get_mut(folder) else {
-        return Ok(());
+        return Ok(None);
     };
     let name = e.name(folder);
     let Some(r) = e.running.as_mut().filter(|r| r.run == run) else {
-        return Ok(());
+        return Ok(None);
     };
     let worker = matches!(&e.desc, Ok(d) if d.kind == PluginKind::Worker);
-    if !r.takes(&msg) {
+    if !r.takes(&msg)? {
         return match msg {
             WorkerToService::SettingsApplied { .. }
             | WorkerToService::SearchRows { .. }
-            | WorkerToService::TaskFailed { .. } => Ok(()),
+            | WorkerToService::TaskFailed { .. } => Ok(None),
             _ if !worker => Err(NOT_ASKED.into()),
             // It goes no further, whatever it was at.
             WorkerToService::GivenBack { reason, .. } => Err(reason),
-            _ => Ok(()),
+            _ => Ok(None),
         };
     }
     match msg {
@@ -1998,18 +2035,14 @@ fn message(shared: &Shared, folder: &str, run: u64, msg: WorkerToService) -> Res
         WorkerToService::TaskFailed { id, reason } => {
             if r.settings_id == Some(id) {
                 // With settings it refused it cannot work.
-                shared
-                    .log
-                    .warn(format!("plugin {name} did not take its settings: {reason}"));
+                log.warn(format!("plugin {name} did not take its settings: {reason}"));
                 stop(e, folder);
                 e.state = PluginState::TurnedOff {
                     reason: clip(reason, MAX_MESSAGE),
                 };
                 e.start_at = None;
             } else if let Some(p) = e.pending.remove(&id) {
-                shared
-                    .log
-                    .warn(format!("plugin {name}: a search failed: {reason}"));
+                log.warn(format!("plugin {name}: a search failed: {reason}"));
                 let _ = p.reply.send((folder.to_owned(), Answer::Over));
             } else if worker {
                 drop(entries);
@@ -2022,9 +2055,6 @@ fn message(shared: &Shared, folder: &str, run: u64, msg: WorkerToService) -> Res
         | WorkerToService::ModelLoaded { .. }
         | WorkerToService::ModelRefused { .. }
         | WorkerToService::GivenBack { .. }) => {
-            if !worker {
-                return Err(NOT_ASKED.into());
-            }
             let back = match &msg {
                 WorkerToService::GivenBack { reason, .. } => Some(reason.clone()),
                 _ => None,
@@ -2051,29 +2081,22 @@ fn message(shared: &Shared, folder: &str, run: u64, msg: WorkerToService) -> Res
                 if done {
                     let took = p.started.elapsed();
                     e.pending.remove(&id);
-                    match e.health.record_work(took) {
-                        Some(FlagChange::Cleared) => {
-                            drop(entries);
-                            shared.broadcast(&Notice::WorkerRecovered { worker: name });
-                        }
-                        Some(FlagChange::Raised {
+                    return Ok(e.health.record_work(took).map(|change| match change {
+                        FlagChange::Cleared => Notice::WorkerRecovered { worker: name },
+                        FlagChange::Raised {
                             now_per_min,
                             normal_per_min,
-                        }) => {
-                            drop(entries);
-                            shared.broadcast(&Notice::WorkerSlow {
-                                worker: name,
-                                now_per_min,
-                                normal_per_min,
-                            });
-                        }
-                        None => {}
-                    }
+                        } => Notice::WorkerSlow {
+                            worker: name,
+                            now_per_min,
+                            normal_per_min,
+                        },
+                    }));
                 }
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// A plugin stopped or was found broken: ended, and started again after a
@@ -2557,12 +2580,27 @@ mod tests {
         assert!(plugins.hand_work("w", 1, &a_file(), ocr).is_ok());
     }
 
-    #[test]
-    fn answers_nobody_asked_for_do_not_count() {
-        let mut e = running(&[], false);
-        let run = e.running.as_mut().unwrap();
-        let answers = |id| {
-            [
+    const REQUESTS: [Request; 5] = [
+        Request::Settings,
+        Request::Model,
+        Request::Search,
+        Request::Text,
+        Request::Tags,
+    ];
+
+    fn rows(id: RequestId, done: bool) -> WorkerToService {
+        WorkerToService::SearchRows {
+            id,
+            rows: Vec::new(),
+            done,
+        }
+    }
+
+    /// Every answer there is, each with the requests it may answer.
+    fn answers(id: RequestId) -> [(WorkerToService, &'static [Request]); 8] {
+        let reason = || "no".to_owned();
+        [
+            (
                 WorkerToService::TextRead(core_protocol::message::TextRead {
                     task: id,
                     image: 1,
@@ -2571,81 +2609,190 @@ mod tests {
                     boxes: Vec::new(),
                     cut: false,
                 }),
+                &[Request::Text],
+            ),
+            (
+                WorkerToService::Tagged(core_protocol::message::Tagged {
+                    task: id,
+                    image: 1,
+                    model: String::new(),
+                    categories: Vec::new(),
+                    description: None,
+                }),
+                &[Request::Tags],
+            ),
+            (
                 WorkerToService::SettingsApplied { id },
-                WorkerToService::SearchRows {
-                    id,
-                    rows: Vec::new(),
-                    done: true,
-                },
-                WorkerToService::ModelLoaded { id },
+                &[Request::Settings],
+            ),
+            (rows(id, true), &[Request::Search]),
+            (WorkerToService::ModelLoaded { id }, &[Request::Model]),
+            (
                 WorkerToService::ModelRefused {
                     id,
-                    reason: "no".into(),
+                    reason: reason(),
                 },
+                &[Request::Model],
+            ),
+            (
                 WorkerToService::TaskFailed {
                     id,
-                    reason: "no".into(),
+                    reason: reason(),
                 },
+                &[
+                    Request::Settings,
+                    Request::Search,
+                    Request::Text,
+                    Request::Tags,
+                ],
+            ),
+            (
                 WorkerToService::GivenBack {
                     id,
-                    reason: "no".into(),
+                    reason: reason(),
                 },
-            ]
-        };
+                &[Request::Text, Request::Tags],
+            ),
+        ]
+    }
+
+    #[test]
+    fn answers_nobody_asked_for_do_not_count() {
+        let mut e = running(&[], false);
+        let run = e.running.as_mut().unwrap();
         let still = Duration::from_secs(9);
-        for msg in answers(3).iter().chain(&answers(RequestId::MAX)) {
-            (run.out, run.still) = (vec![4, 5], still);
-            assert!(!run.takes(msg), "{msg:?}");
-            assert_eq!((&run.out[..], run.still), (&[4, 5][..], still), "{msg:?}");
+        for (msg, fits) in answers(3).iter().chain(&answers(RequestId::MAX)) {
+            let out = vec![(4, fits[0]), (5, fits[0])];
+            (run.out, run.still) = (out.clone(), still);
+            assert_eq!(run.takes(msg), Ok(false), "{msg:?}");
+            assert_eq!((&run.out, run.still), (&out, still), "{msg:?}");
         }
-        for msg in &answers(4) {
-            (run.out, run.still) = (vec![4, 5], still);
-            assert!(run.takes(msg), "{msg:?}");
-            assert_eq!((&run.out[..], run.still), (&[5][..], Duration::ZERO));
-            assert!(!run.takes(msg), "only once: {msg:?}");
+        for (msg, fits) in &answers(4) {
+            (run.out, run.still) = (vec![(4, fits[0]), (5, fits[0])], still);
+            assert_eq!(run.takes(msg), Ok(true), "{msg:?}");
+            assert_eq!(
+                (&run.out[..], run.still),
+                (&[(5, fits[0])][..], Duration::ZERO)
+            );
+            assert_eq!(run.takes(msg), Ok(false), "only once: {msg:?}");
         }
         // More rows of the same search come.
-        let rows = WorkerToService::SearchRows {
-            id: 5,
-            rows: Vec::new(),
-            done: false,
-        };
-        assert!(run.takes(&rows) && run.takes(&rows));
+        run.out = vec![(5, Request::Search)];
+        assert_eq!(run.takes(&rows(5, false)), Ok(true));
+        assert_eq!(run.takes(&rows(5, false)), Ok(true));
         run.still = still;
-        assert!(run.takes(&WorkerToService::Pong { id: 9 }));
+        assert_eq!(run.takes(&WorkerToService::Pong { id: 9 }), Ok(true));
         assert_eq!(run.still, still, "a ping is no step");
-        assert!(run.takes(&WorkerToService::Progress));
+        assert_eq!(run.takes(&WorkerToService::Progress), Ok(true));
         assert_eq!(run.still, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_request_takes_only_its_own_kinds_of_answer() {
+        let mut e = running(&[], false);
+        let run = e.running.as_mut().unwrap();
+        let still = Duration::from_secs(9);
+        let part = (rows(4, false), &[Request::Search][..]);
+        for request in REQUESTS {
+            for (msg, fits) in answers(4).iter().chain([&part]) {
+                let out = vec![(4, request), (5, request)];
+                (run.out, run.still, run.steps) = (out.clone(), still, 7);
+                if fits.contains(&request) {
+                    assert_eq!(run.takes(msg), Ok(true), "{request:?} {msg:?}");
+                    continue;
+                }
+                assert_eq!(run.takes(msg), Err(NOT_ASKED), "{request:?} {msg:?}");
+                assert_eq!((&run.out, run.still, run.steps), (&out, still, 7));
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_of_another_kind_ends_the_plugin() {
+        let (plugins, _holds, _told) = with_worker();
+        let id = plugins.hand_work("w", 1, &a_file(), ocr).unwrap();
+        let send = |msg| message(&plugins, &crate::Log::nowhere(), "w", 1, msg);
+        let ended = |msg| matches!(send(msg), Err(why) if why == NOT_ASKED);
+        assert!(ended(WorkerToService::SettingsApplied { id }));
+        assert!(ended(WorkerToService::ModelLoaded { id }));
+        assert!(plugins.take_results().is_empty());
+        // To something it was not asked at all it is only dropped.
+        let other = WorkerToService::ModelLoaded { id: id + 1 };
+        assert!(matches!(send(other), Ok(None)));
+        let fits = WorkerToService::TaskFailed {
+            id,
+            reason: "no".into(),
+        };
+        assert!(matches!(send(fits), Ok(None)));
+        assert_eq!(plugins.take_results().len(), 1);
+    }
+
+    #[test]
+    fn steps_without_end_do_not_keep_a_plugin_going() {
+        let (second, minute) = (Duration::from_secs(1), Duration::from_secs(60));
+        let step = |e: &mut Entry, msg: &WorkerToService| {
+            assert_eq!(e.running.as_mut().unwrap().takes(msg), Ok(true));
+            e.stands_still(second, minute)
+        };
+        for request in [Request::Text, Request::Search] {
+            let more = |id| match request {
+                Request::Search => rows(id, false),
+                _ => WorkerToService::Progress,
+            };
+            let mut e = running(&[], false);
+            e.running.as_mut().unwrap().out = vec![(4, request), (5, request)];
+            // The most a document of 2,000 pages reports.
+            assert!((1..=24_000).all(|_| !step(&mut e, &more(4))));
+            let hung = (24_001..200_000).find(|_| step(&mut e, &more(4)));
+            assert_eq!(hung, Some(MAX_STEPS + 599), "{request:?}");
+            // An answer: the next request has all of them again.
+            let end = WorkerToService::TaskFailed {
+                id: 4,
+                reason: "no".into(),
+            };
+            assert!(!step(&mut e, &end));
+            assert!((0..MAX_STEPS).all(|_| !step(&mut e, &more(5))));
+        }
+    }
+
+    #[test]
+    fn steps_without_work_are_not_counted() {
+        let mut e = running(&[], false);
+        let run = e.running.as_mut().unwrap();
+        run.out.clear();
+        assert_eq!(run.takes(&WorkerToService::Progress), Ok(true));
+        assert_eq!(run.steps, 0);
     }
 
     #[test]
     fn a_model_may_take_five_minutes_without_a_step() {
         let (plugins, _holds, _told) = with_worker();
         // A file it was asked to read before that.
-        const FILE: RequestId = 0;
-        let out = |e: &mut Entry, ids: Vec<RequestId>| e.running.as_mut().unwrap().out = ids;
+        const FILE: (RequestId, Request) = (0, Request::Text);
+        let out = |e: &mut Entry, asked: Vec<(RequestId, Request)>| {
+            e.running.as_mut().unwrap().out = asked;
+        };
         let id = plugins.load_model("w", 1, WorkKind::Ocr, "m".into());
         let id = id.unwrap();
         let mut entries = plugins.entries();
         let e = entries.get_mut("w").unwrap();
-        out(e, vec![FILE, id]);
+        let model = (id, Request::Model);
+        assert_eq!(e.running.as_ref().unwrap().out.last(), Some(&model));
+        out(e, vec![FILE, model]);
         let (second, minute) = (Duration::from_secs(1), Duration::from_secs(60));
         let looks = |e: &mut Entry| {
             e.running.as_mut().unwrap().still = Duration::ZERO;
             (1..).find(|_| e.stands_still(second, minute))
         };
         assert_eq!(looks(e), Some(600), "it is still at the file");
-        out(e, vec![id]);
+        out(e, vec![model, (id + 1, Request::Text)]);
         assert_eq!(looks(e), Some(300));
         // Loaded: other work has its own time again.
         let run = e.running.as_mut().unwrap();
-        assert!(run.takes(&WorkerToService::ModelLoaded { id }));
-        assert!(run.loads.is_empty());
-        out(e, vec![id + 1]);
+        assert_eq!(run.takes(&WorkerToService::ModelLoaded { id }), Ok(true));
         assert_eq!(looks(e), Some(600));
         // A plugin that sets less for itself keeps that.
-        out(e, vec![id]);
-        e.running.as_mut().unwrap().loads = vec![id];
+        out(e, vec![model]);
         e.desc.as_mut().unwrap().hung_after_minutes = 2;
         assert_eq!(looks(e), Some(120));
     }
@@ -2725,9 +2872,9 @@ mod tests {
             settings_id: None,
             ping: None,
             last_ping: Instant::now(),
-            out: vec![1],
-            loads: Vec::new(),
+            out: vec![(1, Request::Text)],
             still: Duration::ZERO,
+            steps: 0,
             gave_back: false,
             card_closed,
         });
