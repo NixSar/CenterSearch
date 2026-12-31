@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
 - Deleted text and an earlier password or key file no longer stay in the file
   of the stored text: it is cleaned up at once after a new password or after
