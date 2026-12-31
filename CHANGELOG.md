@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.1
 
 - Settings > About downloads the installer of a new version, checks it and
   opens it. Nothing is installed until you start it in the installer.
