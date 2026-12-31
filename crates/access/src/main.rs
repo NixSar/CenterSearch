@@ -10,8 +10,9 @@
 //!   `remove-older` removes it;
 //! - `user` says who runs it;
 //! - `allow-network <user> <path>` only lets paired computers through
-//!   Windows' firewall, and `allows-network <user>` says whether it does
-//!   (exit code 0 yes, 3 no);
+//!   Windows' firewall, and `allows-network <user>` says whether there is
+//!   any rule for them that `remove <user>` takes away (exit code 0 yes, 3
+//!   no);
 //! - `runs` says whether the service is installed and runs (Windows; exit
 //!   code 0 yes, 3 no);
 //! - `version` says which version this is.
@@ -49,7 +50,7 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         ["runs"] => return yes(access::install::runs()),
         #[cfg(windows)]
-        ["allows-network", user] => return yes(access::firewall::is_allowed(user)),
+        ["allows-network", user] => return yes(access::firewall::has_rules(user)),
         #[cfg(windows)]
         ["allow-network", user, path] => access::firewall::allow(user, path.as_ref()),
         #[cfg(any(windows, target_os = "linux"))]

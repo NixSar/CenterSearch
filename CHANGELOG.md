@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Windows: paired computers also see each other on networks that Windows calls
+  public. If Settings > Network shows "Allow in Windows Firewall", click it once,
+  even if you did before. An installation with administrator rights does it by
+  itself. Only computers on the networks this one is connected to are let in.
+- A plugin that sends something other than what it was asked for is started
+  again.
+- A plugin that reports progress without end no longer keeps its file forever:
+  it is started again.
+
 ## 1.1.1
 
 - Settings > About downloads the installer of a new version, checks it and

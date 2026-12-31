@@ -23,8 +23,12 @@ itself and asks no one. Turned on, the service:
 Windows' firewall keeps other computers out until an administrator allows it
 once. Installed with administrator rights, that is done with the installation;
 with user rights, Settings > Network has the button "Allow in Windows
-Firewall", which an administrator must confirm. Two rules are added for private
-networks, for your own CenterSearch only, and are removed with it. On Linux,
+Firewall", which an administrator must confirm. Two rules are added, for your
+own CenterSearch only, and are removed with it. They replace any other rule for
+incoming connections to it, such as those with which Windows blocks it by itself.
+They work whether Windows calls
+your network public or private, and let in only computers on the networks this
+computer is itself connected to. On Linux,
 allow the TCP port above and UDP port 5353 for the local network in your firewall if one
 is in use.
 

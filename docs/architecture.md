@@ -566,12 +566,15 @@ checks every message, answers pings and sends the rows.
   and no step for 10 minutes, or for the `hung_after_minutes` of its manifest, is
   ended and started again; it is never disabled for that. While it loads its
   model it is 5 minutes, or less if the manifest says so. An answer to something
-  it was not asked, or has answered already, is dropped and is no step. The time is added up
+  it was not asked, or has answered already, is dropped and is no step. Steps
+  within one request count up to 100,000 (`MAX_STEPS`); after that only an
+  answer does. The time is added up
   from one look of the service to the next, a few seconds at most each, so the
   computer's sleep does not count. A search shows first rows that come within 2
   seconds and all within 10, else it goes on without the plugin, which is told
   that the search is over and runs on. A plugin that ends by itself or sends a
-  message that fails the checks is started again after 5 seconds, the wait
+  message that fails the checks, or an answer of another kind than the request
+  takes (`Running::takes`), is started again after 5 seconds, the wait
   doubling up to 5 minutes; so is one that could not be launched. Three
   crashes within 10 minutes turn it off, with the reason in Settings > Plugins
   and a notice in the window. Turning it on again starts it afresh.
@@ -648,8 +651,10 @@ Network; turned off, no port is open and nothing is announced.
   is asked for when it is read, not before.
 - Messages have their own size caps: 64 KB for a request, 8 MB for an
   answer.
-- Windows: the access program adds two firewall rules for the user's service on
-  private networks (TCP and mDNS), run by an administrator once: with
+- Windows: the access program adds two firewall rules for the user's service
+  (TCP and mDNS), on public and private networks, for computers of the local
+  subnet only, in place of every other incoming rule for that program, such as
+  the blocking ones Windows makes by itself. It is run by an administrator once: with
   the installation with administrator rights, else from Settings > Network.
 
 ## Previews
