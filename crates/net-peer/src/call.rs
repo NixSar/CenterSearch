@@ -2,13 +2,14 @@
 //!
 //! mDNS calls a group, and some networks do not carry those calls from the
 //! cable to Wi-Fi. The same question sent to the broadcast address arrives
-//! there. It goes out from a port of its own, so it is answered directly to
-//! this machine. What an answer says is trusted no more than what is
-//! announced.
+//! there. It goes out from a port other than mDNS's, so it is answered
+//! directly to this machine: from the UDP port with the number of the TCP
+//! port listened on, which a firewall can be told. What an answer says is
+//! trusted no more than what is announced.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use core_protocol::message::PEER_PROTOCOL_VERSION;
@@ -42,10 +43,16 @@ pub(crate) struct Found {
     pub name: String,
     pub hint: String,
     pub port: u16,
+    /// It speaks this version of the peer protocol.
+    pub same_version: bool,
 }
 
-/// When to call, and the socket the answers come to.
+/// When to call and whom, and the socket the answers come to.
 pub(crate) struct Calls {
+    /// What the socket is bound to; any port when that one is taken.
+    from: SocketAddr,
+    /// Where a call goes.
+    to: fn() -> Vec<SocketAddr>,
     socket: Option<UdpSocket>,
     next: Instant,
     last: Option<Instant>,
@@ -53,8 +60,15 @@ pub(crate) struct Calls {
 }
 
 impl Calls {
-    pub fn new(now: Instant) -> Self {
+    /// Calls from `port` to every local network.
+    pub fn to_networks(port: u16, now: Instant) -> Self {
+        Self::new((Ipv4Addr::UNSPECIFIED, port).into(), networks, now)
+    }
+
+    pub fn new(from: SocketAddr, to: fn() -> Vec<SocketAddr>, now: Instant) -> Self {
         Self {
+            from,
+            to,
             socket: None,
             next: now,
             last: None,
@@ -91,11 +105,12 @@ impl Calls {
             return;
         }
         if self.socket.is_none() {
-            self.socket = open().ok();
+            let any = SocketAddr::new(self.from.ip(), 0);
+            self.socket = open(self.from).or_else(|_| open(any)).ok();
         }
         if let Some(socket) = &self.socket {
-            for network in networks() {
-                let _ = socket.send_to(QUESTION, (network, MDNS_PORT));
+            for to in (self.to)() {
+                let _ = socket.send_to(QUESTION, to);
             }
         }
     }
@@ -122,25 +137,27 @@ impl Calls {
     }
 }
 
-/// A socket on a free port that may call whole networks.
-fn open() -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+/// A socket that may call whole networks.
+fn open(from: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(from)?;
     socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
 
-/// The broadcast address of each local network this machine is in.
-fn networks() -> BTreeSet<Ipv4Addr> {
+/// The mDNS port at the broadcast address of each local network this
+/// machine is in.
+fn networks() -> Vec<SocketAddr> {
     let cards = if_addrs::get_if_addrs().unwrap_or_default();
-    cards
+    let all: BTreeSet<Ipv4Addr> = cards
         .iter()
         .filter(|card| card.is_oper_up() && !card.is_p2p())
         .filter_map(|card| match &card.addr {
             if_addrs::IfAddr::V4(at) => broadcast(at.ip, at.prefixlen),
             if_addrs::IfAddr::V6(_) => None,
         })
-        .collect()
+        .collect();
+    all.into_iter().map(|ip| (ip, MDNS_PORT).into()).collect()
 }
 
 /// The broadcast address of the network of `ip`; `None` for one outside the
@@ -152,16 +169,15 @@ fn broadcast(ip: Ipv4Addr, prefix: u8) -> Option<Ipv4Addr> {
 }
 
 /// The machines an mDNS answer names. Nothing when it is broken, is none,
-/// or speaks of other services or another peer protocol version.
+/// or speaks of other services.
 fn read(data: &[u8]) -> Vec<Found> {
     let machines = records(data).unwrap_or_default();
     let found = |m: Machine| {
-        let port = m.port.filter(|port| *port != 0)?;
-        let same = m.texts.get("v")? == &PEER_PROTOCOL_VERSION.to_string();
-        same.then_some(Found {
+        Some(Found {
+            port: m.port.filter(|port| *port != 0)?,
+            same_version: *m.texts.get("v")? == PEER_PROTOCOL_VERSION.to_string(),
             name: m.texts.get("n")?.clone(),
             hint: m.texts.get("k")?.clone(),
-            port,
         })
     };
     machines.into_values().filter_map(found).collect()
@@ -294,7 +310,7 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const PTR: u16 = 12;
@@ -315,6 +331,11 @@ mod tests {
     /// An answer as `mdns-sd` sends it: the pointer to the machine, its port
     /// and its texts, with names that point back to earlier ones.
     fn answer(version: &str, ttl: u32) -> Vec<u8> {
+        answer_of("0123456789abcdef", version, ttl)
+    }
+
+    /// The same for the machine with the key `hint`.
+    pub(crate) fn answer_of(hint: &str, version: &str, ttl: u32) -> Vec<u8> {
         let mut out = b"\0\0\x84\0\0\0\0\x01\0\0\0\x02".to_vec();
         let service = b"\x0d_centersearch\x04_tcp\x05local\0";
         let machine = [b"\x04desk".as_slice(), &TO_SERVICE].concat();
@@ -325,7 +346,7 @@ mod tests {
         let srv = b"\0\0\0\0\xb9\x6e\x04desk\x05local\0";
         record(&mut out, &to_machine, SRV, ttl, srv);
         let mut txt = Vec::new();
-        for t in ["n=desk", &format!("v={version}"), "k=0123456789abcdef"] {
+        for t in ["n=desk", &format!("v={version}"), &format!("k={hint}")] {
             txt.push(t.len() as u8);
             txt.extend(t.as_bytes());
         }
@@ -333,7 +354,7 @@ mod tests {
         out
     }
 
-    fn now_version() -> String {
+    pub(crate) fn now_version() -> String {
         PEER_PROTOCOL_VERSION.to_string()
     }
 
@@ -343,14 +364,45 @@ mod tests {
             name: "desk".into(),
             hint: "0123456789abcdef".into(),
             port: 47470,
+            same_version: true,
         };
-        assert_eq!(read(&answer(&now_version(), 120)), [desk]);
+        assert_eq!(
+            read(&answer(&now_version(), 120)),
+            std::slice::from_ref(&desk)
+        );
+        let other = Found {
+            same_version: false,
+            ..desk
+        };
+        assert_eq!(read(&answer("1", 120)), [other]);
     }
 
     #[test]
-    fn a_machine_of_another_version_or_signing_off_is_not_taken() {
-        assert!(read(&answer("1", 120)).is_empty());
+    fn a_machine_signing_off_is_not_taken() {
         assert!(read(&answer(&now_version(), 0)).is_empty());
+    }
+
+    fn nobody() -> Vec<SocketAddr> {
+        Vec::new()
+    }
+
+    fn calls(now: Instant) -> Calls {
+        Calls::new((Ipv4Addr::LOCALHOST, 0).into(), nobody, now)
+    }
+
+    #[test]
+    fn calls_come_from_the_port_given_or_from_any_when_it_is_taken() {
+        let port = |calls: &Calls| calls.socket.as_ref().unwrap().local_addr().unwrap().port();
+        let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let from = free.local_addr().unwrap();
+        let now = Instant::now();
+        let mut second = Calls::new(from, nobody, now);
+        second.run(now);
+        assert_ne!(port(&second), from.port());
+        drop(free);
+        let mut first = Calls::new(from, nobody, now);
+        first.run(now);
+        assert_eq!(port(&first), from.port());
     }
 
     #[test]
@@ -402,7 +454,7 @@ mod tests {
     #[test]
     fn three_calls_come_at_the_start_then_one_a_minute() {
         let start = Instant::now();
-        let mut calls = Calls::new(start);
+        let mut calls = calls(start);
         let at: Vec<u64> = (0..=130)
             .filter(|s| calls.due(start + Duration::from_secs(*s)))
             .collect();
@@ -413,7 +465,7 @@ mod tests {
     fn a_call_wanted_soon_waits_for_the_shortest_time() {
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
-        let mut calls = Calls::new(start);
+        let mut calls = calls(start);
         for s in [0, 2, 5] {
             assert!(calls.due(at(s)));
         }

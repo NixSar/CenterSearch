@@ -87,6 +87,9 @@ pub struct Timing {
     /// Network sources are looked at this often: one not reached is tried
     /// again, one reached is checked to be still there.
     pub network_retry: Duration,
+    /// Sharing with paired computers that could not be started is tried
+    /// again this often.
+    pub peers_retry: Duration,
     /// The length of one minute of a network source's rescan interval
     /// (Linux): a minute in a release, shorter in tests.
     pub rescan_minute: Duration,
@@ -103,6 +106,7 @@ impl Default for Timing {
             restart_max: Duration::from_secs(300),
             write_limit: channel::WRITE_LIMIT,
             network_retry: Duration::from_secs(60),
+            peers_retry: Duration::from_secs(30),
             rescan_minute: Duration::from_secs(60),
         }
     }

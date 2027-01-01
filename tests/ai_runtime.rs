@@ -168,6 +168,7 @@ fn timing() -> Timing {
         restart_max: Duration::from_secs(1),
         write_limit: Duration::from_secs(2),
         network_retry: Duration::from_millis(200),
+        peers_retry: Duration::from_secs(30),
         rescan_minute: Duration::from_millis(100),
     }
 }

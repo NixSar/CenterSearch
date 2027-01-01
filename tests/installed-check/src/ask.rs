@@ -230,7 +230,7 @@ pub fn ask(client: &mut Client, args: &[&str]) -> Result<(), String> {
             let peers = client.status().peers;
             println!("this computer: {}", peers.name);
             for m in peers.machines {
-                println!("{} paired {} online {}", m.name, m.paired, m.online);
+                println!("{} paired {} {:?}", m.name, m.paired, m.state);
             }
         }
         ["code"] => {

@@ -6,7 +6,9 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{LIMIT, answers, ask, closed, loopback, node, pair};
+use core_protocol::message::MachineState;
+
+use super::{LIMIT, answers, ask, closed, loopback, node, pair, state};
 
 #[test]
 fn a_stopped_node_answers_no_more_over_a_kept_connection() {
@@ -26,10 +28,11 @@ fn an_announcement_under_a_paired_name_with_another_key_is_not_taken() {
     pair(&a, &b);
     // Another machine says it is `b`.
     a.add_seen("b", loopback(&c), &c.public_key());
-    assert!(a.machines().iter().any(|m| m.name == "b" && m.online));
     let got = ask(&a, LIMIT);
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].total, 5);
+    assert_eq!(state(&a, "b"), Some(MachineState::Connected));
+    assert_eq!(a.machines().len(), 1);
 }
 
 #[test]
@@ -41,16 +44,18 @@ fn the_machines_kept_from_the_network_are_limited_and_have_plain_names() {
     a.add_seen(&"x".repeat(300), at, &[1; 32]);
     a.add_seen("", at, &[1; 32]);
     assert!(a.machines().is_empty());
-    for i in 0..300 {
-        a.add_seen(&format!("machine-{i:03}"), at, &[1; 32]);
+    for i in 0..300u16 {
+        let mut key = [1; 32];
+        key[..2].copy_from_slice(&i.to_be_bytes());
+        a.add_seen(&format!("machine-{i:03}"), at, &key);
     }
     assert_eq!(a.machines().len(), 256);
     // A paired machine is still taken.
     a.add_peer("b", &b.public_key()).unwrap();
+    b.add_peer("a", &a.public_key()).unwrap();
     a.add_seen("b", at, &b.public_key());
-    let list = a.machines();
-    assert_eq!(list.len(), 256);
-    assert!(list.iter().any(|m| m.name == "b" && m.online));
+    assert_eq!(a.machines().len(), 256);
+    assert_eq!(ask(&a, LIMIT).len(), 1);
 }
 
 #[test]

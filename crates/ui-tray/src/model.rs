@@ -9,9 +9,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use core_protocol::message::{
-    MAX_EXCLUDED, MAX_PAIRING_CODE, MAX_QUERY_TEXT, Notice, PluginState, Query, RESCAN_MINUTES,
-    RequestId, ResultRow, RowRange, ServiceReply, Setting, SettingValue, Sort, SortKey, Source,
-    SourceState, SourceStatus, Status, TrayRequest,
+    MAX_EXCLUDED, MAX_PAIRING_CODE, MAX_QUERY_TEXT, MachineState, MachineStatus, Notice,
+    PluginState, Query, RESCAN_MINUTES, RequestId, ResultRow, RowRange, ServiceReply, Setting,
+    SettingValue, Sort, SortKey, Source, SourceState, SourceStatus, Status, TrayRequest,
 };
 
 use crate::appearance::State;
@@ -90,16 +90,41 @@ impl PluginPart {
 }
 
 /// A paired machine's state in Settings > Network.
-pub fn machine_state(m: &core_protocol::message::MachineStatus) -> (State, &'static str) {
-    if m.online {
-        (State::Fine, "Connected")
-    } else {
-        (State::Warning, "Offline")
+pub fn machine_state(state: MachineState) -> (State, &'static str) {
+    match state {
+        MachineState::Connected => (State::Fine, "Connected"),
+        MachineState::Offline => (State::Warning, "Offline"),
+        MachineState::Unpaired => (State::Warning, "Unpaired"),
+        MachineState::NotAnswering => (State::Warning, "Not answering"),
+        MachineState::PairAgain => (State::Warning, "Pair again"),
+        MachineState::OtherVersion => (State::Warning, "Different version"),
+    }
+}
+
+/// What the state means and what to do; nothing for a connected machine.
+pub fn machine_state_why(state: MachineState) -> Option<&'static str> {
+    match state {
+        MachineState::Connected => None,
+        MachineState::Offline => {
+            Some("The other computer is off, not on this network, or not sharing.")
+        }
+        MachineState::Unpaired => {
+            Some("The other computer removed this pairing. Unpair, then pair again.")
+        }
+        MachineState::NotAnswering => {
+            Some("The other computer is on, but its firewall may be blocking CenterSearch.")
+        }
+        MachineState::PairAgain => {
+            Some("CenterSearch was reinstalled on the other computer. Unpair, then pair again.")
+        }
+        MachineState::OtherVersion => {
+            Some("Install the same CenterSearch version on both computers.")
+        }
     }
 }
 
 /// What a search finds on a paired computer.
-pub fn machine_finds_text(m: &core_protocol::message::MachineStatus) -> &'static str {
+pub fn machine_finds_text(m: &MachineStatus) -> &'static str {
     if m.text {
         "File names and text"
     } else {
@@ -331,13 +356,14 @@ impl Model {
         self.ask_status(now);
     }
 
-    /// Whether the service, connected now, sees this paired computer.
+    /// Whether the service, connected now, reaches this paired computer.
     pub fn is_online(&self, machine: &str) -> bool {
         self.connected()
             && self.status_last.is_some()
             && self.status.as_ref().is_some_and(|s| {
                 let mut machines = s.peers.machines.iter();
-                machines.any(|m| m.paired && m.online && m.name == machine)
+                machines
+                    .any(|m| m.paired && m.state == MachineState::Connected && m.name == machine)
             })
     }
 
@@ -415,10 +441,12 @@ impl Model {
                 }
                 self.entries = entries;
                 self.shape = shape;
-                // Turned off, or not on the network: not shown.
+                // Turned off, or not reached: not shown.
                 self.peers.keep(|name| {
-                    let mut all = s.peers.machines.iter();
-                    s.peers.on && all.any(|m| m.name == name && m.paired && m.on && m.online)
+                    let shown = |m: &MachineStatus| {
+                        m.paired && m.on && m.state == MachineState::Connected && m.name == name
+                    };
+                    s.peers.on && s.peers.machines.iter().any(shown)
                 });
                 let asked = self.peers.query.is_some();
                 let ask = s.peers.on != asked && self.query.is_some();
@@ -1861,10 +1889,14 @@ mod tests {
     fn laptop_status(on: bool, online: bool) -> ServiceReply {
         let mut s = status(Vec::new(), true);
         s.peers.on = on;
-        s.peers.machines = vec![core_protocol::message::MachineStatus {
+        s.peers.machines = vec![MachineStatus {
             name: "laptop".into(),
             paired: true,
-            online,
+            state: if online {
+                MachineState::Connected
+            } else {
+                MachineState::Offline
+            },
             on: true,
             text: false,
             files: false,
@@ -1984,18 +2016,23 @@ mod tests {
         ));
         // Shown at once; the next status confirms it.
         assert!(m.status.as_ref().unwrap().peers.on);
+    }
 
-        let machine = |paired, online| core_protocol::message::MachineStatus {
-            name: "laptop".into(),
-            paired,
-            online,
-            on: true,
-            text: false,
-            files: false,
-        };
-        let state = |online| machine_state(&machine(true, online));
-        assert_eq!(state(true), (State::Fine, "Connected"));
-        assert_eq!(state(false), (State::Warning, "Offline"));
+    #[test]
+    fn only_a_connected_computer_has_no_explanation() {
+        use MachineState as S;
+        assert_eq!(machine_state(S::Connected), (State::Fine, "Connected"));
+        assert_eq!(machine_state_why(S::Connected), None);
+        for (state, text) in [
+            (S::Offline, "Offline"),
+            (S::Unpaired, "Unpaired"),
+            (S::NotAnswering, "Not answering"),
+            (S::PairAgain, "Pair again"),
+            (S::OtherVersion, "Different version"),
+        ] {
+            assert_eq!(machine_state(state), (State::Warning, text));
+            assert!(machine_state_why(state).is_some(), "{text}");
+        }
     }
 
     #[test]

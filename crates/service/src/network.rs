@@ -506,6 +506,7 @@ pub(crate) fn run(shared: Arc<Shared>) {
             tidied = Some(Instant::now());
             tidy(&shared);
         }
+        shared.peers.try_again(&shared);
         let sources: Vec<Source> = shared
             .settings()
             .settings

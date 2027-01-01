@@ -213,7 +213,10 @@ fn a_paired_machines_name_is_not_given_to_another_key() {
     // `b` holds a machine named "a" already, under another key.
     let first = node("pair-name", "first", answers(0));
     b.add_peer("a", &first.public_key()).unwrap();
-    assert_eq!(a.pair_with("b", &code), Err(PairError::NoMatch));
+    // A wrong code is not told so.
+    assert_eq!(a.pair_with("b", &other(&code)), Err(PairError::NoMatch));
+    let code = b.show_code().unwrap();
+    assert_eq!(a.pair_with("b", &code), Err(PairError::TheyHaveOne));
     assert_eq!(b.pairing().last, Some(PairOutcome::NameTaken("a".into())));
     // It took one attempt; the code stays for the other two.
     assert_eq!(b.pairing().code.as_deref(), Some(code.as_str()));

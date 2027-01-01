@@ -47,6 +47,10 @@ const PAIRED: &[u8] = b"paired";
 /// paired: it has stored nothing.
 const FULL: &[u8] = b"full";
 
+/// What it sends in place of [`PAIRED`] when it holds a machine of that
+/// name paired under another key: it has stored nothing.
+const HELD: &[u8] = b"held";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Search,
@@ -207,6 +211,57 @@ pub(crate) fn connect(
     .ok_or_else(|| io::ErrorKind::NotConnected.into())
 }
 
+/// How far a machine was reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reached {
+    /// It holds this machine paired.
+    Yes,
+    /// It took the connection and closed it without an answer, as it does
+    /// for a machine it does not hold paired.
+    Closed,
+    /// Nobody took a connection, or what took it said something else.
+    No,
+}
+
+/// Whether the machine that holds the key `their` is reached at one of
+/// `addrs`. Takes at most `limit` to connect and prove the keys. This
+/// computer may have one of the addresses in a network of its own: a
+/// connection to its own address and `own_port` does not count.
+pub(crate) fn probe(
+    addrs: &[SocketAddr],
+    limit: Duration,
+    me: &Identity,
+    their: &Key,
+    own_port: u16,
+) -> Reached {
+    use io::ErrorKind as E;
+    let deadline = Some(Instant::now() + limit);
+    let (me, their) = (me.clone(), *their);
+    let all = reach(addrs, limit, move |stream| {
+        let (to, from) = (stream.peer_addr()?, stream.local_addr()?);
+        if to.ip() == from.ip() && to.port() == own_port {
+            return Err(invalid("this machine"));
+        }
+        match greet(stream, deadline, &me, &their) {
+            Ok(_) => Ok(Reached::Yes),
+            Err(e) => match e.kind() {
+                E::UnexpectedEof | E::ConnectionReset | E::ConnectionAborted | E::BrokenPipe => {
+                    Ok(Reached::Closed)
+                }
+                _ => Err(e),
+            },
+        }
+    });
+    let mut reached = Reached::No;
+    for one in all {
+        reached = one;
+        if one == Reached::Yes {
+            break;
+        }
+    }
+    reached
+}
+
 /// The asking side's handshake of a connection for searches.
 fn greet(
     mut stream: TcpStream,
@@ -352,7 +407,8 @@ fn meet(
 /// none; the error is `NotConnected` when it gives no answer, as a machine
 /// that shows no code, or is another machine: it is told nothing of the
 /// code; `QuotaExceeded` when it holds the code and has the most machines
-/// paired. `name` is this machine's, sent encrypted.
+/// paired; `AlreadyExists` when it holds the code and has another machine
+/// of this name paired. `name` is this machine's, sent encrypted.
 pub(crate) fn pair_ask(
     mut stream: TcpStream,
     deadline: Option<Instant>,
@@ -377,8 +433,10 @@ pub(crate) fn pair_ask(
     let n = noise
         .read_message(&last, &mut buf)
         .map_err(io::Error::other)?;
-    if &buf[..n] == FULL {
-        return Err(io::ErrorKind::QuotaExceeded.into());
+    match &buf[..n] {
+        FULL => return Err(io::ErrorKind::QuotaExceeded.into()),
+        HELD => return Err(io::ErrorKind::AlreadyExists.into()),
+        _ => {}
     }
     if &buf[..n] != PAIRED {
         return Err(invalid("not the end of a pairing"));
@@ -453,6 +511,12 @@ impl Answered {
     /// Tells the other side that it is not paired, as the most are.
     pub fn refuse_full(self) -> io::Result<()> {
         self.end(FULL)
+    }
+
+    /// Tells the other side that it is not paired, as another machine of
+    /// its name is.
+    pub fn refuse_held(self) -> io::Result<()> {
+        self.end(HELD)
     }
 
     fn end(mut self, word: &[u8]) -> io::Result<()> {

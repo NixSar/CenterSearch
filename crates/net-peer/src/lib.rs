@@ -3,12 +3,14 @@
 //! A [`Node`] is one machine's part: it holds the machine's key pair and
 //! its paired machines, listens for them, answers their searches through
 //! the [`Answer`] it was given, asks them, and finds machines on the
-//! network (mDNS, and a question to the whole network). Every connection is encrypted and both ends prove their
-//! keys; a machine whose key is not paired is given no answer. Addresses
-//! outside the local network are neither taken nor connected to.
+//! network (mDNS, and a question to the whole network). Every connection is
+//! encrypted and both ends prove their keys; a machine whose key is not
+//! paired is given no answer. Addresses outside the local network are
+//! neither taken nor connected to.
 
 mod ask;
 mod call;
+mod check;
 mod discover;
 mod identity;
 mod listen;
@@ -16,6 +18,7 @@ pub mod listing;
 pub mod local;
 mod node;
 mod pairing;
+mod seen;
 pub mod sending;
 mod store;
 mod wire;
@@ -25,7 +28,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use core_protocol::message::{PeerReply, PeerRequest, ResultRow};
+use core_protocol::message::{MachineState, PeerReply, PeerRequest, ResultRow};
 
 pub use identity::{Key, key_hint};
 pub use node::{AskJob, Caller, Node, PairJob};
@@ -42,6 +45,9 @@ pub const IDLE: Duration = Duration::from_secs(60);
 
 /// A machine that has not answered a search after this long is left out.
 pub const ASK_LIMIT: Duration = Duration::from_secs(3);
+
+/// A paired machine seen on the network is checked this often.
+pub const CHECK: Duration = Duration::from_secs(60);
 
 /// Answers a paired machine's request; `None` gives no answer and closes
 /// the connection.
@@ -61,6 +67,9 @@ pub struct Config {
     pub announce: bool,
     /// [`IDLE`] in a release.
     pub idle: Duration,
+    /// [`CHECK`] in a release; `None` makes no checks, so only an answer
+    /// tells that a machine is connected.
+    pub check: Option<Duration>,
     /// Machines paired by code, at most; see [`Node::set_most`].
     pub most: u32,
     pub answer: Answer,
@@ -71,8 +80,7 @@ pub struct Config {
 pub struct Machine {
     pub name: String,
     pub paired: bool,
-    /// Seen on the network now, under the key it was paired with.
-    pub online: bool,
+    pub state: MachineState,
     /// "Include in search"; `false` for a machine not paired.
     pub on: bool,
     /// "Allow opening and copying files"; `false` for a machine not paired.
@@ -123,6 +131,9 @@ pub enum PairError {
     Full,
     /// The most are paired on the other machine.
     TheyAreFull,
+    /// The other machine holds one of this machine's name paired, under
+    /// another key.
+    TheyHaveOne,
     /// The paired machines could not be saved.
     NotSaved(String),
 }

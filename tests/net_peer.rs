@@ -57,6 +57,7 @@ fn config(folder: PathBuf, name: &str, answer: Answer) -> Config {
         port: 0,
         announce: false,
         idle: Duration::from_secs(60),
+        check: None,
         most: 10,
         answer,
     }
@@ -114,6 +115,29 @@ mod hardening;
 
 #[path = "net_peer_pairing.rs"]
 mod pairing;
+
+#[path = "net_peer_states.rs"]
+mod states;
+
+/// The state of the machine `name` as `n` tells it; `None` when it is not
+/// listed.
+fn state(n: &Node, name: &str) -> Option<MachineState> {
+    let all = n.machines();
+    all.iter().find(|m| m.name == name).map(|m| m.state)
+}
+
+/// Waits until the machine is in this state, or not listed.
+fn wait_state(n: &Node, name: &str, wanted: Option<MachineState>) {
+    let start = Instant::now();
+    while state(n, name) != wanted {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{name} is {:?}, not {wanted:?}",
+            state(n, name)
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
 
 #[test]
 fn a_paired_machine_answers_with_its_rows_and_the_count() {
@@ -290,10 +314,16 @@ fn machines_are_listed_with_their_state() {
     let list = a.machines();
     let of = |name: &str| list.iter().find(|m| m.name == name).unwrap();
     assert_eq!(list.len(), 2);
-    assert!(of("b").paired && !of("b").online && of("b").on);
-    assert!(!of("c").paired && of("c").online && !of("c").on);
+    assert!(of("b").paired && of("b").on);
+    assert_eq!(of("b").state, MachineState::Offline);
+    assert!(!of("c").paired && !of("c").on);
+    assert_eq!(of("c").state, MachineState::Connected);
+    // Seen is not yet reached; an answer tells that it is.
+    b.add_peer(a.name(), &a.public_key()).unwrap();
     a.add_seen(b.name(), loopback(&b), &b.public_key());
-    assert!(a.machines().iter().any(|m| m.name == "b" && m.online));
+    assert_eq!(state(&a, "b"), Some(MachineState::Offline));
+    assert_eq!(ask(&a, LIMIT).len(), 1);
+    assert_eq!(state(&a, "b"), Some(MachineState::Connected));
 }
 
 #[test]
@@ -413,11 +443,12 @@ fn two_nodes_find_each_other_search_and_unpair() {
         let mut c = config(test_dir(&format!("peer-mdns-{name}")), name, answers(n));
         c.announce = true;
         c.bind = Ipv4Addr::UNSPECIFIED.into();
+        c.check = Some(net_peer::CHECK);
         Node::start(c).unwrap()
     };
     let a = announced("cs-test-a", 0);
     let b = announced("cs-test-b", 5);
-    let seen = |n: &Node, other: &str| n.machines().iter().any(|m| m.name == other && m.online);
+    let seen = |n: &Node, other: &str| state(n, other) == Some(MachineState::Connected);
     let start = Instant::now();
     while !(seen(&a, "cs-test-b") && seen(&b, "cs-test-a")) {
         assert!(
@@ -446,6 +477,8 @@ fn two_nodes_find_each_other_search_and_unpair() {
             .iter()
             .any(|m| m.name == "cs-test-a" && m.paired)
     );
+    wait_state(&a, "cs-test-b", Some(MachineState::Connected));
+    wait_state(&b, "cs-test-a", Some(MachineState::Connected));
     let got = ask(&a, LIMIT);
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].machine, "cs-test-b");
@@ -453,4 +486,9 @@ fn two_nodes_find_each_other_search_and_unpair() {
 
     assert!(b.unpair("cs-test-a").unwrap());
     assert!(ask(&a, LIMIT).is_empty());
+    wait_state(&a, "cs-test-b", Some(MachineState::Unpaired));
+
+    // It signs off: gone at once, not when its time has run out.
+    b.stop();
+    wait_state(&a, "cs-test-b", Some(MachineState::Offline));
 }

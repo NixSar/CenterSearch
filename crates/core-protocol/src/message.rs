@@ -694,8 +694,7 @@ pub enum LastPairing {
 pub struct MachineStatus {
     pub name: String,
     pub paired: bool,
-    /// Seen on the network now.
-    pub online: bool,
+    pub state: MachineState,
     /// "Include in search"; `false` for a machine not paired.
     pub on: bool,
     /// The machine took this computer's password or key file for what
@@ -703,6 +702,24 @@ pub struct MachineStatus {
     pub text: bool,
     /// "Allow opening and copying files": the machine may read files of this one.
     pub files: bool,
+}
+
+/// Whether a machine can be asked, and if not, why. A machine not paired is
+/// `Connected` while it is seen on the network, or `OtherVersion`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineState {
+    /// Not seen on the network, or not reached yet.
+    Offline,
+    /// Reached, and it holds this machine paired.
+    Connected,
+    /// Reached, and it does not hold this machine paired.
+    Unpaired,
+    /// Seen on the network and not reached.
+    NotAnswering,
+    /// Only a machine of its name with another key is seen.
+    PairAgain,
+    /// It speaks another version of the peer protocol.
+    OtherVersion,
 }
 
 /// Machines listed in one status answer, at most.

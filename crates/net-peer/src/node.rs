@@ -5,61 +5,34 @@ use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use core_protocol::message::{MAX_LABEL, MAX_MACHINES, PeerReply, PeerRequest};
+use core_protocol::message::{MAX_LABEL, MachineState, PeerReply, PeerRequest};
 
+use crate::check::{self, Checks};
 use crate::identity::{Identity, Key, key_hint};
 use crate::pairing::Code;
-use crate::store::Store;
+use crate::seen::{Seen, Sighting, Source};
+use crate::store::{Peer, Store};
 use crate::wire::{self, Session};
 use crate::{
     Answer, Answered, CODE_TIME, Config, Counts, Machine, PairError, PairOutcome, Pairing, ask,
-    discover, listen, local, pairing,
+    discover, listen, pairing,
 };
 
-/// Where a machine was seen on the network.
-pub(crate) struct Seen {
-    /// Every local address it announced, one at least: it need not be
-    /// reachable at each.
-    pub addrs: Vec<SocketAddr>,
-    /// The short form of the key it announced.
-    pub hint: String,
-    /// Its mDNS name, by which it is taken out again; `None` when mDNS did
-    /// not find it.
-    pub fullname: Option<String>,
-    /// When it is taken out unless heard of again; `None` when mDNS tells
-    /// its end, or the address was given by hand.
-    pub until: Option<Instant>,
-}
-
-impl Seen {
-    /// Whether its time is over.
-    pub fn is_over(&self, now: Instant) -> bool {
-        self.until.is_some_and(|until| now >= until)
-    }
-
-    /// Lets it end at `until`, unless it was given by hand or ends already.
-    pub fn limit(&mut self, until: Instant) {
-        if self.fullname.is_some() && self.until.is_none() {
-            self.until = Some(until);
-        }
-    }
-
-    /// Whether `new` may take its place: what runs out does not take the
-    /// place of what does not.
-    fn gives_way_to(&self, new: &Seen) -> bool {
-        new.until.is_none() || self.until.is_some()
-    }
-}
-
+/// Of the locks, `store` is taken before `seen` and `seen` before `checks`.
 pub(crate) struct Inner {
     pub name: String,
     pub identity: Identity,
+    /// The port listened on.
+    pub port: u16,
     pub store: Mutex<Store>,
-    pub seen: Mutex<HashMap<String, Seen>>,
+    pub seen: Mutex<Seen>,
+    pub checks: Mutex<Checks>,
+    /// The thread that checks, to wake it.
+    pub checker: OnceLock<Thread>,
     /// One kept connection per machine asked.
     pub kept: Mutex<HashMap<String, Session>>,
     /// The same for copying files.
@@ -167,12 +140,6 @@ impl Caller<'_> {
     }
 }
 
-/// Machines kept from the network, at most.
-const MAX_SEEN: usize = MAX_MACHINES;
-
-/// Addresses kept of one machine, at most.
-const MAX_ADDRESSES: usize = 16;
-
 /// A name that may be shown: not empty, at most [`MAX_LABEL`] bytes, no
 /// control characters.
 pub(crate) fn plain_name(name: &str) -> bool {
@@ -180,36 +147,50 @@ pub(crate) fn plain_name(name: &str) -> bool {
 }
 
 impl Inner {
-    /// Takes where a machine was seen. What the network says is not
-    /// trusted: a name that may not be shown, an address outside the
-    /// local network, a short key form that is not one, and a paired
-    /// machine's name under another key are not taken. At most
-    /// [`MAX_SEEN`] machines are kept, each with [`MAX_ADDRESSES`]; a
-    /// paired one takes the place of one that is not.
-    pub fn see(&self, name: String, mut at: Seen) {
-        let hint_ok = at.hint.len() == 16 && at.hint.bytes().all(|b| b.is_ascii_hexdigit());
-        at.addrs.retain(|a| local::is_local(a.ip()));
-        at.addrs.truncate(MAX_ADDRESSES);
-        if !plain_name(&name) || !hint_ok || at.addrs.is_empty() {
-            return;
+    /// Takes where a machine was seen; see [`Seen::take`]. A paired one
+    /// seen at a new address is checked at once.
+    pub fn see(&self, sighting: Sighting, now: Instant) {
+        let paired = paired_hints(&lock(&self.store));
+        let hint = sighting.hint.clone();
+        let is_paired = |hint: &str| paired.iter().any(|h| h == hint);
+        let new = lock(&self.seen).take(sighting, is_paired, now);
+        if new && is_paired(&hint) {
+            lock(&self.checks).soon(&hint, now);
+            self.wake_checker();
         }
-        let store = lock(&self.store);
-        let paired = store.by_name(&name).map(|p| key_hint(&p.key));
-        if paired.as_ref().is_some_and(|hint| *hint != at.hint) {
-            return;
+    }
+
+    fn wake_checker(&self) {
+        if let Some(t) = self.checker.get() {
+            t.unpark();
         }
-        let mut seen = lock(&self.seen);
-        if seen.get(&name).is_some_and(|s| !s.gives_way_to(&at)) {
-            return;
+    }
+
+    /// Whether the paired machine with `key` answered a request. One that
+    /// did not is checked at once.
+    pub fn heard(&self, key: &Key, answered: bool) {
+        let (hint, now) = (key_hint(key), Instant::now());
+        let mut checks = lock(&self.checks);
+        if answered {
+            checks.answered(&hint, now);
+        } else {
+            checks.soon(&hint, now);
+            drop(checks);
+            self.wake_checker();
         }
-        if !seen.contains_key(&name) && seen.len() >= MAX_SEEN {
-            let other = seen.keys().find(|n| store.by_name(n).is_none()).cloned();
-            match (paired, other) {
-                (Some(_), Some(other)) => seen.remove(&other),
-                _ => return,
-            };
-        }
-        seen.insert(name, at);
+    }
+
+    /// The machine was just paired: a connection kept under its name may be
+    /// to another key, and what was known of it no longer counts.
+    pub fn paired_anew(&self, name: &str, key: &Key) {
+        self.forget_kept(name);
+        lock(&self.checks).forget(&key_hint(key));
+        self.wake_checker();
+    }
+
+    /// Where the paired machine `p` is asked; empty when it is not seen.
+    fn addrs(&self, p: &Peer) -> Vec<SocketAddr> {
+        lock(&self.seen).addrs(&key_hint(&p.key))
     }
 
     /// The code showing, for one of the attempts it takes. `None` when
@@ -233,6 +214,11 @@ impl Inner {
     }
 }
 
+/// The short forms of the paired machines' keys.
+fn paired_hints(store: &Store) -> Vec<String> {
+    store.peers().iter().map(|p| key_hint(&p.key)).collect()
+}
+
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -240,8 +226,7 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A running node. Stopped by [`Node::stop`] or when dropped.
 pub struct Node {
     inner: Arc<Inner>,
-    port: u16,
-    listener: Option<JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
     discovery: Option<discover::Discovery>,
 }
 
@@ -258,8 +243,11 @@ impl Node {
         let inner = Arc::new(Inner {
             name: config.name,
             identity,
+            port,
             store: Mutex::new(store),
             seen: Mutex::default(),
+            checks: Mutex::new(Checks::new(config.check)),
+            checker: OnceLock::new(),
             kept: Mutex::default(),
             kept_for_copies: Mutex::default(),
             answer: config.answer,
@@ -275,38 +263,44 @@ impl Node {
         // Announcing first: when it fails nothing runs yet, and the port
         // is free again once `listener` is dropped.
         let discovery = if config.announce {
-            Some(discover::Discovery::start(inner.clone(), port)?)
+            Some(discover::Discovery::start(inner.clone())?)
         } else {
             None
         };
-        let for_thread = inner.clone();
+        // Dropped when a thread cannot be started, which stops the rest.
+        let mut node = Self {
+            inner,
+            threads: Vec::new(),
+            discovery,
+        };
+        let for_thread = node.inner.clone();
         let listening = thread::Builder::new()
             .name("peer-listener".into())
-            .spawn(move || listen::run(&for_thread, &listener));
-        match listening {
-            Ok(listening) => Ok(Self {
-                inner,
-                port,
-                listener: Some(listening),
-                discovery,
-            }),
-            Err(e) => {
-                inner.stopping.store(true, Ordering::SeqCst);
-                if let Some(d) = discovery {
-                    d.stop();
-                }
-                Err(e)
-            }
+            .spawn(move || listen::run(&for_thread, &listener))?;
+        node.threads.push(listening);
+        if config.check.is_some() {
+            let for_thread = node.inner.clone();
+            let checking = thread::Builder::new()
+                .name("peer-checker".into())
+                .spawn(move || check::run(&for_thread))?;
+            let _ = node.inner.checker.set(checking.thread().clone());
+            node.threads.push(checking);
         }
+        Ok(node)
     }
 
     pub fn name(&self) -> &str {
         &self.inner.name
     }
 
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &Inner {
+        &self.inner
+    }
+
     /// The port listened on.
     pub fn port(&self) -> u16 {
-        self.port
+        self.inner.port
     }
 
     pub fn public_key(&self) -> Key {
@@ -330,8 +324,7 @@ impl Node {
     /// answered from now on.
     pub fn add_peer(&self, name: &str, key: &Key) -> io::Result<()> {
         lock(&self.inner.store).add(name, key)?;
-        // A connection kept under the name may be to another key.
-        self.inner.forget_kept(name);
+        self.inner.paired_anew(name, key);
         Ok(())
     }
 
@@ -391,15 +384,21 @@ impl Node {
     /// part that takes time, which needs the node no longer.
     pub fn pair_job(&self, machine: &str, code: &str) -> Result<PairJob, PairError> {
         let code = Code::new(pairing::plain_code(code).ok_or(PairError::BadCode)?);
-        if lock(&self.inner.store).by_name(machine).is_some() {
+        let store = lock(&self.inner.store);
+        if store.by_name(machine).is_some() {
             return Err(PairError::NameTaken);
         }
-        let (addrs, hint) = lock(&self.inner.seen)
-            .get(machine)
-            .map(|s| (s.addrs.clone(), s.hint.clone()))
-            .ok_or(PairError::NotSeen)?;
-        let store = lock(&self.inner.store);
-        if self.inner.is_full(&store, |key| key_hint(key) == hint) {
+        let (addrs, hint) = {
+            let paired = paired_hints(&store);
+            let seen = lock(&self.inner.seen);
+            let others = seen.others(|hint| paired.iter().any(|h| h == hint));
+            let found = others
+                .iter()
+                .find(|(name, _, same)| *name == machine && *same);
+            let (_, hint, _) = found.ok_or(PairError::NotSeen)?;
+            (seen.addrs(hint), (*hint).to_owned())
+        };
+        if self.inner.is_full(&store, |_| false) {
             return Err(PairError::Full);
         }
         drop(store);
@@ -442,38 +441,66 @@ impl Node {
 
     /// [`Node::add_seen`] for a machine with several addresses.
     pub fn add_seen_at(&self, name: &str, addrs: &[SocketAddr], key: &Key) {
-        let at = Seen {
-            addrs: addrs.to_vec(),
-            hint: key_hint(key),
-            fullname: None,
-            until: None,
-        };
-        self.inner.see(name.to_owned(), at);
+        self.see_by_hand(name, addrs, key, true);
     }
 
-    /// Every machine paired or seen on the network, by name.
+    /// [`Node::add_seen`] for a machine with another version of the peer
+    /// protocol.
+    pub fn add_seen_of_other_version(&self, name: &str, addr: SocketAddr, key: &Key) {
+        self.see_by_hand(name, &[addr], key, false);
+    }
+
+    fn see_by_hand(&self, name: &str, addrs: &[SocketAddr], key: &Key, same_version: bool) {
+        let sighting = Sighting {
+            name: name.to_owned(),
+            hint: key_hint(key),
+            same_version,
+            addrs: addrs.to_vec(),
+            source: Source::Hand,
+        };
+        self.inner.see(sighting, Instant::now());
+    }
+
+    /// Every machine paired or seen on the network, by name. A paired one
+    /// keeps the name it was paired with. A name is given once: a machine
+    /// that is not paired and has the name of a paired one is left out.
     pub fn machines(&self) -> Vec<Machine> {
         let store = lock(&self.inner.store);
         let seen = lock(&self.inner.seen);
+        let checks = lock(&self.inner.checks);
+        let paired = paired_hints(&store);
+        let others = seen.others(|hint| paired.iter().any(|h| h == hint));
+        let state = |p: &Peer| {
+            let hint = key_hint(&p.key);
+            let mut of_its_name = others.iter().filter(|(name, ..)| *name == p.name);
+            match (seen.same_version(&hint), of_its_name.next()) {
+                (Some(true), _) => checks.state(&hint),
+                (Some(false), _) | (None, Some((_, _, false))) => MachineState::OtherVersion,
+                (None, Some(_)) => MachineState::PairAgain,
+                (None, None) => MachineState::Offline,
+            }
+        };
         let mut list: Vec<Machine> = store
             .peers()
             .iter()
             .map(|p| Machine {
                 name: p.name.clone(),
                 paired: true,
-                online: seen
-                    .get(&p.name)
-                    .is_some_and(|s| s.hint == key_hint(&p.key)),
+                state: state(p),
                 on: p.on,
                 files: p.files,
             })
             .collect();
-        for name in seen.keys() {
+        for (name, _, same_version) in &others {
             if store.by_name(name).is_none() {
                 list.push(Machine {
-                    name: name.clone(),
+                    name: (*name).to_owned(),
                     paired: false,
-                    online: true,
+                    state: if *same_version {
+                        MachineState::Connected
+                    } else {
+                        MachineState::OtherVersion
+                    },
                     on: false,
                     files: false,
                 });
@@ -488,19 +515,13 @@ impl Node {
     /// which closes when every machine has answered or was given up.
     /// `None` when there is no machine to ask.
     pub fn ask(&self, req: &PeerRequest, limit: Duration) -> Option<mpsc::Receiver<Answered>> {
-        let targets: Vec<(String, Key, Vec<SocketAddr>)> = {
-            let store = lock(&self.inner.store);
-            let seen = lock(&self.inner.seen);
-            store
-                .peers()
-                .iter()
-                .filter(|p| p.on)
-                .filter_map(|p| {
-                    let s = seen.get(&p.name)?;
-                    (s.hint == key_hint(&p.key)).then(|| (p.name.clone(), p.key, s.addrs.clone()))
-                })
-                .collect()
-        };
+        let targets: Vec<(String, Key, Vec<SocketAddr>)> = lock(&self.inner.store)
+            .peers()
+            .iter()
+            .filter(|p| p.on)
+            .map(|p| (p.name.clone(), p.key, self.inner.addrs(p)))
+            .filter(|(.., addrs)| !addrs.is_empty())
+            .collect();
         if targets.is_empty() {
             return None;
         }
@@ -527,14 +548,13 @@ impl Node {
     /// is not there. Run without the node held, as it waits.
     pub fn ask_job(&self, machine: &str, req: &PeerRequest) -> Option<AskJob> {
         let store = lock(&self.inner.store);
-        let seen = lock(&self.inner.seen);
-        let p = store.peers().iter().find(|p| p.name == machine)?;
-        let s = seen.get(&p.name)?;
-        (s.hint == key_hint(&p.key)).then(|| AskJob {
+        let p = store.by_name(machine)?;
+        let addrs = self.inner.addrs(p);
+        (!addrs.is_empty()).then(|| AskJob {
             inner: self.inner.clone(),
             name: p.name.clone(),
             key: p.key,
-            addrs: s.addrs.clone(),
+            addrs,
             req: req.clone(),
         })
     }
@@ -549,10 +569,11 @@ impl Node {
         // A pairing that holds the store ends its write first; one that
         // comes after sees `stopping` and writes nothing.
         drop(lock(&self.inner.store));
+        self.inner.wake_checker();
         if let Some(d) = self.discovery.take() {
             d.stop();
         }
-        if let Some(t) = self.listener.take() {
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
         listen::close_all(&self.inner);
@@ -614,6 +635,7 @@ impl PairJob {
             let other = matches!(&asked, Err(e) if e.kind() == io::ErrorKind::NotConnected);
             key = asked.map_err(|e| match e.kind() {
                 io::ErrorKind::QuotaExceeded => PairError::TheyAreFull,
+                io::ErrorKind::AlreadyExists => PairError::TheyHaveOne,
                 _ => PairError::NoMatch,
             });
             if !other {
@@ -638,8 +660,7 @@ impl PairJob {
             .add(&self.machine, &key)
             .map_err(|e| PairError::NotSaved(e.to_string()))?;
         drop(store);
-        // A connection kept under the name may be to another key.
-        inner.forget_kept(&self.machine);
+        inner.paired_anew(&self.machine, &key);
         Ok(())
     }
 }
@@ -653,61 +674,6 @@ impl Drop for Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn seen(fullname: Option<&str>, until: Option<Instant>) -> Seen {
-        Seen {
-            addrs: vec!["192.168.0.2:47470".parse().unwrap()],
-            hint: "0123456789abcdef".into(),
-            fullname: fullname.map(Into::into),
-            until,
-        }
-    }
-
-    #[test]
-    fn only_a_machine_found_by_an_answer_runs_out() {
-        let now = Instant::now();
-        let later = now + Duration::from_secs(180);
-        let answered = seen(None, Some(later));
-        assert!(!answered.is_over(now));
-        assert!(answered.is_over(later));
-        assert!(!seen(Some("desk"), None).is_over(later));
-        assert!(!seen(None, None).is_over(later));
-    }
-
-    #[test]
-    fn a_limit_is_for_what_mdns_found() {
-        let now = Instant::now();
-        let (soon, later) = (
-            now + Duration::from_secs(60),
-            now + Duration::from_secs(180),
-        );
-        let mut found = seen(Some("desk"), None);
-        found.limit(later);
-        assert_eq!(found.until, Some(later));
-        let mut answered = seen(None, Some(soon));
-        answered.limit(later);
-        assert_eq!(answered.until, Some(soon));
-        let mut by_hand = seen(None, None);
-        by_hand.limit(later);
-        assert_eq!(by_hand.until, None);
-    }
-
-    #[test]
-    fn an_answer_takes_no_lasting_place() {
-        let until = Some(Instant::now());
-        let (answer, mdns, by_hand) = (
-            seen(None, until),
-            seen(Some("desk"), None),
-            seen(None, None),
-        );
-        assert!(!mdns.gives_way_to(&answer));
-        assert!(!by_hand.gives_way_to(&answer));
-        assert!(answer.gives_way_to(&answer));
-        assert!(answer.gives_way_to(&mdns));
-        assert!(mdns.gives_way_to(&mdns));
-        // What the mDNS part left behind when it was started anew.
-        assert!(seen(Some("desk"), until).gives_way_to(&answer));
-    }
 
     #[test]
     fn an_attempts_end_is_told_only_for_its_own_code() {

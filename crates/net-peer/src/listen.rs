@@ -176,11 +176,16 @@ fn serve(inner: &Inner, id: u64, stream: TcpStream) {
             inner.idle.min(HANDSHAKE_LIMIT)
         };
         session.set_deadline(Instant::now() + limit);
-        let Ok(req) = session.recv::<PeerRequest>() else {
-            if !proven {
-                inner.failed.fetch_add(1, Ordering::Relaxed);
+        let req = match session.recv::<PeerRequest>() {
+            Ok(req) => req,
+            Err(e) => {
+                // One that leaves after the handshake only checked whether
+                // it is paired here.
+                if !proven && e.kind() != io::ErrorKind::UnexpectedEof {
+                    inner.failed.fetch_add(1, Ordering::Relaxed);
+                }
+                return;
             }
-            return;
         };
         if !proven {
             proven = true;
@@ -242,7 +247,9 @@ fn pair(inner: &Inner, stream: TcpStream, deadline: Option<Instant>) {
         }
         let mut store = lock(&inner.store);
         if store.by_name(&a.name).is_some_and(|p| p.key != a.key) {
+            drop(store);
             refused = Some(PairOutcome::NameTaken(a.name.clone()));
+            let _ = a.refuse_held();
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the name"));
         }
         if inner.is_full(&store, |key| *key == a.key) {
@@ -260,8 +267,7 @@ fn pair(inner: &Inner, stream: TcpStream, deadline: Option<Instant>) {
         claimed.set(true);
         store.add(&a.name, &a.key)?;
         drop(store);
-        // A connection kept under the name may be to another key.
-        inner.forget_kept(&a.name);
+        inner.paired_anew(&a.name, &a.key);
         let name = a.name.clone();
         // Paired here from now on, whether or not this arrives.
         let _ = a.confirm();

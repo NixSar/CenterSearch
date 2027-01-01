@@ -608,13 +608,25 @@ Network; turned off, no port is open and nothing is announced.
   machine's name, the protocol version and a short form of its public key.
   The same question also goes to the broadcast address of every local
   network the machine is in, three times at the start and then once a
-  minute, as some networks do not carry mDNS from the cable to Wi-Fi. A
-  machine found only by its answer is kept for 3 minutes after the last one.
+  minute, as some networks do not carry mDNS from the cable to Wi-Fi. The
+  answers come to the UDP port with the number of the TCP port, or to any free
+  one when that is taken. A machine found only by its answer is kept for 3
+  minutes after the last one.
   When the system refuses to sign a network card up for mDNS, which Windows
   does after the card lost its address, the mDNS part is started anew.
   What is announced or answered is not trusted: an address outside the local
-  network, a name that cannot be shown, and a paired machine's name under
-  another key are dropped, and at most 256 machines are kept.
+  network and a name that cannot be shown are dropped. Machines are kept by the
+  short form of their key (`seen.rs`), at most 256, each with the addresses mDNS
+  gave and those it answered from, 16 of each, so a false announcement takes no
+  real address away. A paired
+  machine is known by its key and keeps the name it was paired with.
+- State (`check.rs`, `MachineState`): a paired machine seen on the network is
+  checked when it appears, when it did not answer a request, and once a minute.
+  A check connects and ends after the handshake, which the other side completes
+  only for a machine it holds paired. Closed twice in a row means that it does
+  not. A machine of a paired one's name with another key is shown as to be
+  paired again while the real one is not seen; one with another version of the
+  peer protocol is neither asked nor paired.
 - Connections: a TCP port, the first free one of the 100 from 47470 on, kept in
   the settings until it is taken at a start; connections are taken only from local network addresses, at
   most 64 at a time and at most 4 from one address that have not yet proven
@@ -633,7 +645,10 @@ Network; turned off, no port is open and nothing is announced.
   within 3 seconds, or it is left out of that search. The rows of all machines
   are one table below the local results (`peer_table.rs`, `peer_view.rs`).
 - Pairing stops at `peers_max` machines (10, at most 32): the machine that is
-  full says so to the other, after the code was right.
+  full says so to the other, after the code was right. So does one that holds
+  another key under the other's name.
+- Starting that fails, as when the port is taken, is tried again every 30
+  seconds while sharing is on.
 - Files: `PeerRequest::File` opens a file, asks for its pieces and closes it, or
   lists a folder, up to 1,000 names at a time. `files` in `peers.toml` says
   whether a machine may; it is off when missing and is read for every request.

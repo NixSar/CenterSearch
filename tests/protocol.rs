@@ -1068,7 +1068,7 @@ fn version_11_messages_round_trip() {
         machines: vec![MachineStatus {
             name: "desk".into(),
             paired: true,
-            online: false,
+            state: MachineState::Offline,
             on: true,
             text: false,
             files: true,
@@ -1147,6 +1147,31 @@ fn version_36_folders_of_a_machine_are_listed_in_checked_parts() {
         assert!(refused(&listed(vec![entry(name)])), "{name:?}");
     }
     assert!(refused(&listed(vec![entry("a"); MAX_LISTED + 1])));
+}
+
+#[test]
+fn version_37_every_state_of_a_machine_round_trips() {
+    const { assert!(PROTOCOL_VERSION >= 37) };
+    let machine = |state| MachineStatus {
+        name: "desk".into(),
+        paired: true,
+        state,
+        on: true,
+        text: false,
+        files: false,
+    };
+    let mut status = sample_status();
+    status.peers.machines = [
+        MachineState::Offline,
+        MachineState::Connected,
+        MachineState::Unpaired,
+        MachineState::NotAnswering,
+        MachineState::PairAgain,
+        MachineState::OtherVersion,
+    ]
+    .map(machine)
+    .to_vec();
+    round_trip(&ServiceReply::Status(status));
 }
 
 #[test]
@@ -1242,7 +1267,7 @@ fn peer_messages_past_their_limits_are_refused() {
         MachineStatus {
             name: "desk".into(),
             paired: false,
-            online: true,
+            state: MachineState::Connected,
             on: false,
             text: false,
             files: false,

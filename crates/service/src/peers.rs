@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::RangeInclusive;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -59,6 +60,8 @@ pub(crate) const NO_ANSWER: &str = "That computer did not answer. Try again.";
 const FULL: &str = "Pairing limit reached. Raise it or unpair a computer.";
 const THEY_ARE_FULL: &str =
     "Pairing limit reached on the other computer. Raise it or unpair a computer there.";
+const THEY_HAVE_ONE: &str =
+    "The other computer still has this one paired. Unpair it there, then pair again.";
 const NOT_TAKEN: &str = "The other computer did not accept this password or key file. Use the one set up there. After a wrong one, wait up to a minute before the next try.";
 /// A machine whose password or key file did not open waits this long
 /// before its next one is looked at, and twice as long after each further
@@ -328,6 +331,7 @@ pub(crate) fn pair_with(shared: &Shared, machine: &str, code: &str) -> Result<()
         }
         PairError::Full => FULL.into(),
         PairError::TheyAreFull => THEY_ARE_FULL.into(),
+        PairError::TheyHaveOne => THEY_HAVE_ONE.into(),
         PairError::NotSaved(e) => format!("The paired computers could not be saved: {e}. Check the free space on its drive, then try again."),
     })
 }
@@ -384,6 +388,11 @@ pub(crate) struct Peers {
     config: PeerConfig,
     name: String,
     node: Mutex<Option<Node>>,
+    /// Held while the node is started or stopped, which takes a while:
+    /// `node` is free meanwhile. Taken before every other lock.
+    changing: Mutex<()>,
+    /// When starting it was last tried.
+    tried: Mutex<Option<Instant>>,
     /// Why the node could not be started; empty while it runs or is off.
     problem: Mutex<String>,
     /// The service this belongs to, for answering other machines.
@@ -479,6 +488,8 @@ impl Peers {
             config,
             name,
             node: Mutex::new(None),
+            changing: Mutex::default(),
+            tried: Mutex::default(),
             problem: Mutex::default(),
             shared: OnceLock::new(),
             text: Mutex::default(),
@@ -569,26 +580,59 @@ impl Peers {
         self.problem.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn changing(&self) -> MutexGuard<'_, ()> {
+        self.changing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn start(&self, shared: &Shared) -> std::io::Result<()> {
+        let _changing = self.changing();
+        self.start_now(shared)
+    }
+
+    /// [`Peers::start`] with `changing` held.
+    fn start_now(&self, shared: &Shared) -> std::io::Result<()> {
         let started = self.start_node(shared);
         *self.problem() = match &started {
             Ok(()) => String::new(),
             Err(e) => e.to_string(),
         };
+        *self.tried.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         started
     }
 
+    /// Starts the node again that could not be started, while the setting
+    /// says on: every `peers_retry` of the service's timing.
+    pub fn try_again(&self, shared: &Shared) {
+        let tried = *self.tried.lock().unwrap_or_else(PoisonError::into_inner);
+        if tried.is_none_or(|t| t.elapsed() < shared.timing.peers_retry) {
+            return;
+        }
+        let _changing = self.changing();
+        let before = self.problem().clone();
+        let on = shared.settings().settings.peers_on;
+        if !on || before.is_empty() {
+            return;
+        }
+        if let Err(e) = self.start_now(shared)
+            && e.to_string() != before
+        {
+            shared
+                .log
+                .error(format!("paired machines not started: {e}"));
+        }
+    }
+
     fn start_node(&self, shared: &Shared) -> std::io::Result<()> {
-        // Read before the node's lock: the settings' lock is never taken
-        // while it is held.
+        if shared.stopping.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("the service is stopping"));
+        }
+        if self.node().is_some() {
+            return Ok(());
+        }
         let (kept, limits) = {
             let s = shared.settings();
             (s.settings.peer_port, Limits::of(&s.settings))
         };
-        let mut node = self.node();
-        if node.is_some() {
-            return Ok(());
-        }
         let weak = self.owner();
         let answer: Answer = Arc::new(move |caller, req| {
             let shared = weak.upgrade()?;
@@ -602,6 +646,7 @@ impl Peers {
                 port,
                 announce: self.config.announce,
                 idle: net_peer::IDLE,
+                check: Some(net_peer::CHECK),
                 most: limits.most,
                 answer: answer.clone(),
             })
@@ -611,8 +656,10 @@ impl Peers {
             None => kept_or_free(kept, net_peer::DEFAULT_PORT, start)?,
         };
         let port = started.port();
-        *node = Some(started);
-        drop(node);
+        *self.node() = Some(started);
+        // The limit may have been changed while it started.
+        let most = Limits::of(&shared.settings().settings).most;
+        self.with_node(|n| n.set_most(most));
         // Kept, so other machines and a firewall find it there again.
         if self.config.port.is_none()
             && kept != Some(port)
@@ -628,10 +675,13 @@ impl Peers {
 
     /// Stops the node, if it runs, and logs what it counted.
     pub fn stop(&self, shared: &Shared) {
+        let _changing = self.changing();
+        // Taken out first: nobody waits for its end.
+        let node = self.node().take();
         shared.previews.end_all();
         shared.copies.end_all();
         self.problem().clear();
-        if let Some(node) = self.node().take() {
+        if let Some(node) = node {
             let c = node.counts();
             node.stop();
             shared.log.info(format!(
@@ -678,7 +728,7 @@ impl Peers {
                 .take(MAX_MACHINES)
                 .map(|m| MachineStatus {
                     paired: m.paired,
-                    online: m.online,
+                    state: m.state,
                     on: m.on,
                     text: m.paired && taken_by.contains(&m.name),
                     files: m.files,

@@ -11,12 +11,14 @@ Settings > Network > "Share search with paired computers".
 While it is off, CenterSearch listens on no network port, does not announce
 itself and asks no one. Turned on, the service:
 
-- announces this computer on the local network under its host name, and
-  lists the other computers that announce themselves;
+- announces this computer on the local network under its host name with your
+  account's name, and lists the other computers that announce themselves. It
+  also asks the whole network for them, about once a minute;
 - listens on a TCP port: the first free one from 47470 on, since every user of a
   computer has a CenterSearch of their own (`peer_port` in `service.toml` keeps
   it, and can set another; when it is taken at the start, the first free one
-  takes its place);
+  takes its place). When it cannot start, the reason is shown and it is tried
+  again every 30 seconds;
 - answers only computers that are paired with this one, and only from
   addresses on the local network. Anything else gets no answer.
 
@@ -28,9 +30,9 @@ own CenterSearch only, and are removed with it. They replace any other rule for
 incoming connections to it, such as those with which Windows blocks it by itself.
 They work whether Windows calls
 your network public or private, and let in only computers on the networks this
-computer is itself connected to. On Linux,
-allow the TCP port above and UDP port 5353 for the local network in your firewall if one
-is in use.
+computer is itself connected to. On Linux, if a firewall is in use, allow for
+the local network in it the TCP port above, the UDP port with the same number and
+UDP port 5353.
 
 Installed with administrator rights, CenterSearch starts with the computer and
 answers paired computers also when nobody is signed in. Installed with user
@@ -42,9 +44,21 @@ Settings > Network shows "This computer" with its name, "Paired computers",
 and "Other computers on your network", which are not asked and get no
 answer. A paired computer has its state:
 
-- "Connected": asked on every search while "Include in search" is on.
-- "Offline": not seen on the network now.
+- "Connected": it was reached and has this computer paired. It is asked on every
+  search while "Include in search" is on.
+- "Offline": it is off, not on this network, or not sharing.
+- "Unpaired": it removed this pairing. Unpair it here, then pair again.
+- "Not answering": it is on, but cannot be reached. Its firewall may be blocking
+  CenterSearch.
+- "Pair again": CenterSearch was reinstalled there and has a new key. Unpair it
+  here, then pair again.
+- "Different version": install the same CenterSearch version on both computers.
+  Other computers on your network can show this too, in place of "Pair…".
 - "File names only" or "File names and text": what a search finds there.
+
+The state is checked when a computer appears, when it does not answer, and once a
+minute. A computer that gets another name stays paired, and is listed here under
+the name it had.
 
 Two numbers above the list: "Maximum paired computers" (10, from 1 to 32) and
 "Maximum results per computer" (50, from 10 to 1,000). When the most are paired,
@@ -79,7 +93,8 @@ sign of that.
 
 A computer is not paired under a name that another paired computer holds:
 the computer that holds the name says "A computer named … is already
-paired. Unpair it, then pair again."
+paired. Unpair it, then pair again." Where the code was typed it says "The other
+computer still has this one paired. Unpair it there, then pair again."
 
 The code never crosses the network. Both computers work out a key from it
 (CPace on ristretto255 with SHA-512) and then prove that key to each other

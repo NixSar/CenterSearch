@@ -57,6 +57,7 @@ fn start(name: String, folder: PathBuf, number: u16) -> io::Result<Node> {
         port: PORT + number,
         announce: true,
         idle: net_peer::IDLE,
+        check: Some(net_peer::CHECK),
         most: 32,
         answer: Arc::new(move |_, req| {
             let PeerRequest::Search { id, text, .. } = req else {

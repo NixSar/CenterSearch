@@ -42,8 +42,22 @@ pub(crate) fn one(
     }
 }
 
-/// The machine's reply to `req`, as [`one`] gets it.
+/// The machine's reply to `req`, as [`one`] gets it. Whether it came tells
+/// the state of the machine.
 pub(crate) fn reply(
+    inner: &Inner,
+    name: &str,
+    key: &Key,
+    addrs: &[SocketAddr],
+    req: &PeerRequest,
+    limit: Duration,
+) -> Option<PeerReply> {
+    let reply = exchanged(inner, name, key, addrs, req, limit);
+    inner.heard(key, reply.is_some());
+    reply
+}
+
+fn exchanged(
     inner: &Inner,
     name: &str,
     key: &Key,

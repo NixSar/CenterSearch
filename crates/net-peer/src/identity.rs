@@ -1,9 +1,12 @@
 //! This machine's key pair (X25519), made once and kept in `peer.key` in
-//! the service's data folder, which only the system account or root reads.
+//! the service's data folder, which only the account it runs for and
+//! administrators read.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+
+use zeroize::Zeroizing;
 
 /// A public key.
 pub type Key = [u8; 32];
@@ -14,7 +17,8 @@ const FILE: &str = "peer.key";
 
 #[derive(Clone)]
 pub(crate) struct Identity {
-    pub private: Vec<u8>,
+    /// Wiped from memory after use, as is every copy of it.
+    pub private: Zeroizing<Vec<u8>>,
     pub public: Key,
 }
 
@@ -24,14 +28,14 @@ impl Identity {
     /// silently, as every paired machine holds it.
     pub fn load_or_create(folder: &Path) -> io::Result<Self> {
         let path = folder.join(FILE);
-        match fs::read(&path) {
+        match fs::read(&path).map(Zeroizing::new) {
             Ok(bytes) => {
                 let public: Key = bytes
                     .get(32..)
                     .and_then(|p| p.try_into().ok())
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "key file"))?;
                 Ok(Self {
-                    private: bytes[..32].to_vec(),
+                    private: Zeroizing::new(bytes[..32].to_vec()),
                     public,
                 })
             }
@@ -63,7 +67,7 @@ impl Identity {
             .try_into()
             .map_err(|_| io::Error::other("key length"))?;
         Ok(Self {
-            private: pair.private,
+            private: Zeroizing::new(pair.private),
             public,
         })
     }

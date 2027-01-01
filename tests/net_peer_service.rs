@@ -12,8 +12,8 @@ use centersearch_tests::test_dir;
 use channel::Framed;
 use core_protocol::handshake::{Hello, HelloReply, Role};
 use core_protocol::message::{
-    PeersStatus, Query, RowOpen, RowRange, ServiceReply, Sort, SortKey, Source, SourceState,
-    Status, TrayRequest,
+    MachineState, PeersStatus, Query, RowOpen, RowRange, ServiceReply, Sort, SortKey, Source,
+    SourceState, Status, TrayRequest,
 };
 use fs_generic::{DriveId, DriveInfo, DriveSource};
 use service::{Config, Folders, Log, PeerConfig, Service, Settings, SettingsFile, Timing};
@@ -96,6 +96,7 @@ impl Setup {
             timing: Timing {
                 poll: Duration::from_millis(50),
                 housekeeping: Duration::from_millis(100),
+                peers_retry: Duration::from_millis(300),
                 ..Timing::default()
             },
             network: std::sync::Arc::new(service::SystemNetwork),
@@ -174,6 +175,20 @@ impl Tray {
 
     fn peers(&mut self) -> PeersStatus {
         self.status().peers
+    }
+
+    /// Waits until the service tells this state of the machine.
+    fn wait_state(&mut self, machine: &str, wanted: MachineState) {
+        let start = Instant::now();
+        loop {
+            let all = self.peers().machines;
+            let state = all.iter().find(|m| m.name == machine).map(|m| m.state);
+            if state == Some(wanted) {
+                return;
+            }
+            assert!(start.elapsed() < WAIT, "{machine} is {state:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// `Ok` for Done, the message for Refused.
@@ -355,6 +370,27 @@ fn why_sharing_could_not_be_started_is_told() {
 }
 
 #[test]
+fn sharing_that_could_not_be_started_is_tried_again_by_itself() {
+    let s = Setup::new("retry", true, false);
+    let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let svc = s.start_on(Vec::new(), taken.local_addr().unwrap().port());
+    let mut tray = Tray::connect(&s);
+    assert!(!tray.peers().problem.is_empty());
+    drop(taken);
+    let start = Instant::now();
+    while tray.peers().name != "svc" {
+        assert!(start.elapsed() < WAIT, "not started again");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(tray.peers().problem, "");
+    // Turned off, it stays off.
+    let off = tray.command(|id| TrayRequest::SetPeersOn { id, on: false });
+    assert_eq!(off, Ok(()));
+    thread::sleep(Duration::from_millis(900));
+    assert!(svc.peer_node(|_| ()).is_none());
+}
+
+#[test]
 fn machines_are_listed_unticked_and_unpaired() {
     let s = Setup::new("machines", true, false);
     let svc = s.start(Vec::new());
@@ -370,10 +406,9 @@ fn machines_are_listed_unticked_and_unpaired() {
         m.remove(0)
     };
     let m = one(&mut tray);
-    assert_eq!(
-        (m.name.as_str(), m.paired, m.online, m.on),
-        ("b", true, true, true)
-    );
+    assert_eq!((m.name.as_str(), m.paired, m.on), ("b", true, true));
+    // `b` does not hold the service paired.
+    tray.wait_state("b", MachineState::Unpaired);
 
     let untick = |id| TrayRequest::SetMachineOn {
         id,

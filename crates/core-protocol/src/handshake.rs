@@ -12,7 +12,7 @@ use crate::message::{MAX_LABEL, MAX_MESSAGE};
 use crate::validate::{self, Validate};
 
 /// Raised whenever any message type changes.
-pub const PROTOCOL_VERSION: u32 = 36;
+pub const PROTOCOL_VERSION: u32 = 37;
 
 /// Raised whenever a message between the service and a plugin changes
 /// ([`crate::message::ServiceToWorker`], [`crate::message::WorkerToService`],

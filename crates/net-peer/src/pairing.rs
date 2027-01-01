@@ -191,7 +191,7 @@ pub(crate) fn answer_with(
 
 /// 32 random bytes, from the system through `snow`'s key pair maker.
 pub(crate) fn random() -> io::Result<Seed> {
-    let private = Zeroizing::new(crate::identity::Identity::generate()?.private);
+    let private = crate::identity::Identity::generate()?.private;
     let mut text = Zeroizing::new(Vec::with_capacity(64));
     text.extend_from_slice(b"CenterSearch pairing random");
     text.extend_from_slice(&private);

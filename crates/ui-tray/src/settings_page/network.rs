@@ -216,7 +216,7 @@ impl Window {
             self.mark(ui, NETWORK, &m.name, &r);
             row.cell(ui, |ui| ui.weak(model::machine_finds_text(m)));
             row.cell(ui, |ui| {
-                let (state, text) = model::machine_state(m);
+                let (state, text) = model::machine_state(m.state);
                 say::status(ui, state, text);
             });
             row.cell(ui, |ui| {
@@ -249,6 +249,9 @@ impl Window {
                 }
             });
         });
+        if let Some(why) = model::machine_state_why(m.state) {
+            say::explanation(ui, why);
+        }
         let open = self.text_key.as_ref().is_some_and(|r| r.machine == m.name);
         if open && m.text {
             self.text_key = None;
@@ -313,17 +316,25 @@ impl Window {
     }
 
     /// A computer that is not paired, with "Pair…" and the row for the code
-    /// it shows.
+    /// it shows; one that cannot be paired, with its state.
     fn other_computer(&mut self, ui: &mut egui::Ui, m: &MachineStatus) {
+        let why_not = model::machine_state_why(m.state);
         line(ui, |ui| {
             let r = ui.strong(&m.name);
             self.mark(ui, NETWORK, &m.name, &r);
-            if self.button(ui, NETWORK, "Pair…").clicked() {
+            if why_not.is_some() {
+                let (state, text) = model::machine_state(m.state);
+                say::status(ui, state, text);
+            } else if self.button(ui, NETWORK, "Pair…").clicked() {
                 self.pair_open = Some(m.name.clone());
                 self.pair_code.clear();
                 self.model.pair_message = None;
             }
         });
+        if let Some(why) = why_not {
+            say::explanation(ui, why);
+            return;
+        }
         if self.pair_open.as_deref() != Some(m.name.as_str()) {
             return;
         }

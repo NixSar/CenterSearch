@@ -1,7 +1,7 @@
 //! Pairing through the service: the test program plays the tray app, a
 //! plain node is the other machine.
 
-use core_protocol::message::{LastPairing, TrayRequest};
+use core_protocol::message::{LastPairing, MachineState, TrayRequest};
 use net_peer::PairOutcome;
 
 use super::super::{answers, loopback, node};
@@ -93,18 +93,33 @@ fn the_service_pairs_with_a_machine_that_shows_a_code() {
     let code = b.show_code().unwrap();
     let typed = format!("{}-{}", &code[..4], &code[4..]);
     assert_eq!(tray.command(pair_with("b", &typed)), Ok(()));
-    let p = tray.peers();
-    assert!(
-        p.machines
-            .iter()
-            .any(|m| m.name == "b" && m.paired && m.online)
-    );
+    assert!(tray.peers().machines.iter().all(|m| m.paired));
+    tray.wait_state("b", MachineState::Connected);
     assert_eq!(b.pairing().last, Some(PairOutcome::Paired("svc".into())));
 
     let m = tray.command(pair_with("b", "1234")).unwrap_err();
     assert!(m.contains("8 digits"), "{m}");
     let m = tray.command(pair_with("nobody", &code)).unwrap_err();
     assert!(m.contains("not on the network"), "{m}");
+}
+
+#[test]
+fn an_old_pairing_on_the_other_computer_is_told_where_the_code_is_typed() {
+    let s = Setup::new("pair-held", true, false);
+    let svc = s.start(Vec::new());
+    let mut tray = Tray::connect(&s);
+    let b = node("peer-service-pair-held", "b", answers(0));
+    b.add_peer("svc", &[5; 32]).unwrap();
+    svc.peer_node(|n| n.add_seen("b", loopback(&b), &b.public_key()));
+    let code = b.show_code().unwrap();
+    assert_eq!(
+        tray.command(pair_with("b", &code)),
+        Err(
+            "The other computer still has this one paired. Unpair it there, then pair again."
+                .into()
+        )
+    );
+    assert!(tray.peers().machines.iter().all(|m| !m.paired));
 }
 
 #[test]
