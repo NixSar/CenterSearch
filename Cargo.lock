@@ -20,7 +20,7 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
 name = "access"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "chacha20poly1305",
  "channel",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "ai-ocr"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "ab_glyph",
  "image",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "ai-runtime"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "core-protocol",
  "libc",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "centersearch-tests"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "access",
  "ai-runtime",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "channel"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "core-protocol",
  "libc",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "core-protocol"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "postcard",
  "serde",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "documents"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "anydoc",
  "encoding_rs",
@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "fence"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "libc",
 ]
@@ -1771,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "fs-generic"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "index-store",
  "inotify",
@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "fs-network"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "fs-ntfs"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "fs-generic",
  "index-store",
@@ -2363,7 +2363,7 @@ dependencies = [
 
 [[package]]
 name = "index-store"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "crc32fast",
  "icu_normalizer",
@@ -2416,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "installed-check"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "centersearch-tests",
  "channel",
@@ -2674,7 +2674,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "localtime"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -2766,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "media-db"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "argon2",
  "blake2 0.11.0",
@@ -2931,7 +2931,7 @@ dependencies = [
 
 [[package]]
 name = "net-peer"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "core-protocol",
  "curve25519-dalek",
@@ -3445,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "peer-node"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "core-protocol",
  "net-peer",
@@ -3483,7 +3483,7 @@ dependencies = [
 
 [[package]]
 name = "pictures"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "chardetng",
  "core-protocol",
@@ -3569,7 +3569,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugin-file"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "flate2",
  "zip",
@@ -3577,7 +3577,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-sdk"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "centersearch-tests",
  "core-protocol",
@@ -3686,7 +3686,7 @@ dependencies = [
 
 [[package]]
 name = "preview"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "core-protocol",
  "media-db",
@@ -3764,7 +3764,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "query-engine"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "index-store",
  "memchr",
@@ -4146,7 +4146,7 @@ dependencies = [
 
 [[package]]
 name = "service"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "access",
  "ai-runtime",
@@ -4478,11 +4478,11 @@ dependencies = [
 
 [[package]]
 name = "test-folders"
-version = "1.1.2"
+version = "1.1.3"
 
 [[package]]
 name = "test-plugin"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "plugin-sdk",
 ]
@@ -4753,7 +4753,7 @@ dependencies = [
 
 [[package]]
 name = "ui-tray"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "access",
  "ashpd",

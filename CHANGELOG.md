@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.3
+
+- Paired computers find each other more reliably.
+- Settings > Network shows what is wrong with a paired computer and what to do
+  about it.
+- A paired computer that gets another name stays paired.
+- Sharing that could not be started is tried again every 30 seconds.
+- Linux: if a firewall is in use, also allow the UDP port with the same number as
+  the TCP port for sharing.
+- Install this version on every paired computer.
+
 ## 1.1.2
 
 - The Up key stops at the first result. It no longer goes on into the search box
