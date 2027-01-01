@@ -606,9 +606,15 @@ Network; turned off, no port is open and nothing is announced.
   status carries the code with its time left and how the last pairing ended.
 - Finding: mDNS on the local network (`_centersearch._tcp`), with the
   machine's name, the protocol version and a short form of its public key.
-  What is announced is not trusted: an address outside the local network,
-  a name that cannot be shown, and a paired machine's name under another
-  key are dropped, and at most 256 machines are kept.
+  The same question also goes to the broadcast address of every local
+  network the machine is in, three times at the start and then once a
+  minute, as some networks do not carry mDNS from the cable to Wi-Fi. A
+  machine found only by its answer is kept for 3 minutes after the last one.
+  When the system refuses to sign a network card up for mDNS, which Windows
+  does after the card lost its address, the mDNS part is started anew.
+  What is announced or answered is not trusted: an address outside the local
+  network, a name that cannot be shown, and a paired machine's name under
+  another key are dropped, and at most 256 machines are kept.
 - Connections: a TCP port, the first free one of the 100 from 47470 on, kept in
   the settings until it is taken at a start; connections are taken only from local network addresses, at
   most 64 at a time and at most 4 from one address that have not yet proven

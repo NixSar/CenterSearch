@@ -27,9 +27,32 @@ pub(crate) struct Seen {
     pub addrs: Vec<SocketAddr>,
     /// The short form of the key it announced.
     pub hint: String,
-    /// Its mDNS name, by which it is taken out again; `None` when the
-    /// address was given by hand.
+    /// Its mDNS name, by which it is taken out again; `None` when mDNS did
+    /// not find it.
     pub fullname: Option<String>,
+    /// When it is taken out unless heard of again; `None` when mDNS tells
+    /// its end, or the address was given by hand.
+    pub until: Option<Instant>,
+}
+
+impl Seen {
+    /// Whether its time is over.
+    pub fn is_over(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now >= until)
+    }
+
+    /// Lets it end at `until`, unless it was given by hand or ends already.
+    pub fn limit(&mut self, until: Instant) {
+        if self.fullname.is_some() && self.until.is_none() {
+            self.until = Some(until);
+        }
+    }
+
+    /// Whether `new` may take its place: what runs out does not take the
+    /// place of what does not.
+    fn gives_way_to(&self, new: &Seen) -> bool {
+        new.until.is_none() || self.until.is_some()
+    }
 }
 
 pub(crate) struct Inner {
@@ -176,6 +199,9 @@ impl Inner {
             return;
         }
         let mut seen = lock(&self.seen);
+        if seen.get(&name).is_some_and(|s| !s.gives_way_to(&at)) {
+            return;
+        }
         if !seen.contains_key(&name) && seen.len() >= MAX_SEEN {
             let other = seen.keys().find(|n| store.by_name(n).is_none()).cloned();
             match (paired, other) {
@@ -420,6 +446,7 @@ impl Node {
             addrs: addrs.to_vec(),
             hint: key_hint(key),
             fullname: None,
+            until: None,
         };
         self.inner.see(name.to_owned(), at);
     }
@@ -626,6 +653,61 @@ impl Drop for Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seen(fullname: Option<&str>, until: Option<Instant>) -> Seen {
+        Seen {
+            addrs: vec!["192.168.0.2:47470".parse().unwrap()],
+            hint: "0123456789abcdef".into(),
+            fullname: fullname.map(Into::into),
+            until,
+        }
+    }
+
+    #[test]
+    fn only_a_machine_found_by_an_answer_runs_out() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(180);
+        let answered = seen(None, Some(later));
+        assert!(!answered.is_over(now));
+        assert!(answered.is_over(later));
+        assert!(!seen(Some("desk"), None).is_over(later));
+        assert!(!seen(None, None).is_over(later));
+    }
+
+    #[test]
+    fn a_limit_is_for_what_mdns_found() {
+        let now = Instant::now();
+        let (soon, later) = (
+            now + Duration::from_secs(60),
+            now + Duration::from_secs(180),
+        );
+        let mut found = seen(Some("desk"), None);
+        found.limit(later);
+        assert_eq!(found.until, Some(later));
+        let mut answered = seen(None, Some(soon));
+        answered.limit(later);
+        assert_eq!(answered.until, Some(soon));
+        let mut by_hand = seen(None, None);
+        by_hand.limit(later);
+        assert_eq!(by_hand.until, None);
+    }
+
+    #[test]
+    fn an_answer_takes_no_lasting_place() {
+        let until = Some(Instant::now());
+        let (answer, mdns, by_hand) = (
+            seen(None, until),
+            seen(Some("desk"), None),
+            seen(None, None),
+        );
+        assert!(!mdns.gives_way_to(&answer));
+        assert!(!by_hand.gives_way_to(&answer));
+        assert!(answer.gives_way_to(&answer));
+        assert!(answer.gives_way_to(&mdns));
+        assert!(mdns.gives_way_to(&mdns));
+        // What the mDNS part left behind when it was started anew.
+        assert!(seen(Some("desk"), until).gives_way_to(&answer));
+    }
 
     #[test]
     fn an_attempts_end_is_told_only_for_its_own_code() {

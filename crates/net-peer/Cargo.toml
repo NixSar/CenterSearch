@@ -13,6 +13,7 @@ core-protocol.workspace = true
 serde.workspace = true
 toml.workspace = true
 mdns-sd.workspace = true
+if-addrs.workspace = true
 snow.workspace = true
 curve25519-dalek.workspace = true
 sha2.workspace = true

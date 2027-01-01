@@ -3,11 +3,12 @@
 //! A [`Node`] is one machine's part: it holds the machine's key pair and
 //! its paired machines, listens for them, answers their searches through
 //! the [`Answer`] it was given, asks them, and finds machines on the
-//! network (mDNS). Every connection is encrypted and both ends prove their
+//! network (mDNS, and a question to the whole network). Every connection is encrypted and both ends prove their
 //! keys; a machine whose key is not paired is given no answer. Addresses
 //! outside the local network are neither taken nor connected to.
 
 mod ask;
+mod call;
 mod discover;
 mod identity;
 mod listen;
