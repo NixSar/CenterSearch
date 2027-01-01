@@ -622,9 +622,9 @@ Network; turned off, no port is open and nothing is announced.
   machine is known by its key and keeps the name it was paired with.
 - State (`check.rs`, `MachineState`): a paired machine seen on the network is
   checked when it appears, when it did not answer a request, and once a minute.
-  A check connects and ends after the handshake, which the other side completes
-  only for a machine it holds paired. Closed twice in a row means that it does
-  not. A machine of a paired one's name with another key is shown as to be
+  A check connects and ends after the handshake, in which the other side proves
+  its key and says whether it holds this machine paired: nobody else can say
+  that it does not. Checks that run end at once when the node stops. A machine of a paired one's name with another key is shown as to be
   paired again while the real one is not seen; one with another version of the
   peer protocol is neither asked nor paired.
 - Connections: a TCP port, the first free one of the 100 from 47470 on, kept in
@@ -635,7 +635,7 @@ Network; turned off, no port is open and nothing is announced.
   machine may use every free one but one kept for each other paired machine. Each
   opens with a Noise IK handshake
   (`Noise_IK_25519_ChaChaPoly_BLAKE2s`) that must finish within 5 seconds;
-  a key that is not paired gets no answer. Everything after it is
+  a key that is not paired is told so, encrypted, and nothing else. Everything after it is
   encrypted. A connection silent for 60 seconds is closed.
 - A search goes to every paired, ticked machine that is online, with its
   filters but the one by source, the saved searches it uses and its order. The

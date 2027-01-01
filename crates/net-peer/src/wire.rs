@@ -13,8 +13,10 @@
 //! `XXpsk3` with it, in which each learns the other's key.
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::mpsc;
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,6 +53,12 @@ const FULL: &[u8] = b"full";
 /// name paired under another key: it has stored nothing.
 const HELD: &[u8] = b"held";
 
+/// What the answering side of a search connection sends with its handshake
+/// message, encrypted, to a machine it does not hold paired. Only the
+/// holder of its key can send it, and only a machine that knows that key
+/// gets it.
+const UNPAIRED: &[u8] = b"unpaired";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Search,
@@ -70,6 +78,9 @@ const PAIRED_LIMIT: Duration = Duration::from_secs(5);
 
 /// The asking side of a pairing waits this long for the first answer.
 const ANSWER_LIMIT: Duration = Duration::from_millis(1500);
+
+/// A probe looks this often whether the node stops.
+const STOP_LOOK: Duration = Duration::from_millis(50);
 
 #[cfg(test)]
 #[path = "wire_tests.rs"]
@@ -176,7 +187,7 @@ pub(crate) fn reach<T: Send + 'static>(
     addrs: &[SocketAddr],
     limit: Duration,
     then: impl Fn(TcpStream) -> io::Result<T> + Clone + Send + 'static,
-) -> mpsc::IntoIter<T> {
+) -> mpsc::Receiver<T> {
     let (tx, rx) = mpsc::channel();
     for &addr in addrs {
         let tx = tx.clone();
@@ -190,7 +201,7 @@ pub(crate) fn reach<T: Send + 'static>(
                 }
             });
     }
-    rx.into_iter()
+    rx
 }
 
 /// Connects to the machine that holds the key `their`, at whichever of
@@ -207,8 +218,8 @@ pub(crate) fn connect(
     reach(addrs, limit, move |stream| {
         greet(stream, deadline, &me, &their)
     })
-    .next()
-    .ok_or_else(|| io::ErrorKind::NotConnected.into())
+    .recv()
+    .map_err(|_| io::ErrorKind::NotConnected.into())
 }
 
 /// How far a machine was reached.
@@ -216,53 +227,96 @@ pub(crate) fn connect(
 pub(crate) enum Reached {
     /// It holds this machine paired.
     Yes,
-    /// It took the connection and closed it without an answer, as it does
-    /// for a machine it does not hold paired.
-    Closed,
-    /// Nobody took a connection, or what took it said something else.
+    /// It says that it does not hold this machine paired.
+    Unpaired,
+    /// Nobody took a connection, or what took it did not prove the key.
     No,
 }
 
+/// What the connections of one probe share.
+struct Probe {
+    me: Identity,
+    their: Key,
+    /// Each once more, to end it; `None` once the probe is over.
+    streams: Mutex<Option<Vec<TcpStream>>>,
+}
+
+impl Probe {
+    fn streams(&self) -> MutexGuard<'_, Option<Vec<TcpStream>>> {
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn try_one(
+        &self,
+        stream: TcpStream,
+        deadline: Option<Instant>,
+        own_port: u16,
+    ) -> io::Result<Reached> {
+        let (to, from) = (stream.peer_addr()?, stream.local_addr()?);
+        if to.ip() == from.ip() && to.port() == own_port {
+            return Err(invalid("this machine"));
+        }
+        match self.streams().as_mut() {
+            Some(all) => all.push(stream.try_clone()?),
+            None => return Err(io::ErrorKind::Interrupted.into()),
+        }
+        match greet(stream, deadline, &self.me, &self.their) {
+            Ok(_) => Ok(Reached::Yes),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(Reached::Unpaired),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Ends what still runs.
+    fn end(&self) {
+        for s in self.streams().take().into_iter().flatten() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 /// Whether the machine that holds the key `their` is reached at one of
-/// `addrs`. Takes at most `limit` to connect and prove the keys. This
-/// computer may have one of the addresses in a network of its own: a
-/// connection to its own address and `own_port` does not count.
+/// `addrs`. Takes at most `limit` to connect and prove the keys, and ends at
+/// once when `stopping` is set. This computer may have one of the addresses
+/// in a network of its own: a connection to its own address and `own_port`
+/// does not count.
 pub(crate) fn probe(
     addrs: &[SocketAddr],
     limit: Duration,
     me: &Identity,
     their: &Key,
     own_port: u16,
+    stopping: &AtomicBool,
 ) -> Reached {
-    use io::ErrorKind as E;
     let deadline = Some(Instant::now() + limit);
-    let (me, their) = (me.clone(), *their);
-    let all = reach(addrs, limit, move |stream| {
-        let (to, from) = (stream.peer_addr()?, stream.local_addr()?);
-        if to.ip() == from.ip() && to.port() == own_port {
-            return Err(invalid("this machine"));
-        }
-        match greet(stream, deadline, &me, &their) {
-            Ok(_) => Ok(Reached::Yes),
-            Err(e) => match e.kind() {
-                E::UnexpectedEof | E::ConnectionReset | E::ConnectionAborted | E::BrokenPipe => {
-                    Ok(Reached::Closed)
-                }
-                _ => Err(e),
-            },
-        }
+    let probe = Arc::new(Probe {
+        me: me.clone(),
+        their: *their,
+        streams: Mutex::new(Some(Vec::new())),
     });
-    let mut reached = Reached::No;
-    for one in all {
-        reached = one;
-        if one == Reached::Yes {
-            break;
+    // A connection made after the probe is over finds no keys and is closed.
+    let weak = Arc::downgrade(&probe);
+    let all = reach(addrs, limit, move |stream| match weak.upgrade() {
+        Some(probe) => probe.try_one(stream, deadline, own_port),
+        None => Err(io::ErrorKind::Interrupted.into()),
+    });
+    let reached = loop {
+        if stopping.load(Ordering::SeqCst) {
+            break Reached::No;
         }
-    }
+        match all.recv_timeout(STOP_LOOK) {
+            Ok(reached) => break reached,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break Reached::No,
+        }
+    };
+    probe.end();
     reached
 }
 
-/// The asking side's handshake of a connection for searches.
+/// The asking side's handshake of a connection for searches. Fails with
+/// `PermissionDenied` when the other side proves its key and says that it
+/// does not hold this machine paired.
 fn greet(
     mut stream: TcpStream,
     deadline: Option<Instant>,
@@ -280,14 +334,20 @@ fn greet(
     write_all(&mut stream, &HELLO, deadline)?;
     write_chunk(&mut stream, &buf[..n], deadline)?;
     let reply = read_chunk(&mut stream, deadline)?;
-    hs.read_message(&reply, &mut buf)
+    let n = hs
+        .read_message(&reply, &mut buf)
         .map_err(io::Error::other)?;
+    match &buf[..n] {
+        b"" => {}
+        UNPAIRED => return Err(io::ErrorKind::PermissionDenied.into()),
+        _ => return Err(invalid("not the end of a handshake")),
+    }
     let noise = hs.into_transport_mode().map_err(io::Error::other)?;
     Ok(Session::new(stream, noise))
 }
 
 /// Takes a connection for searches: the session and the connecting
-/// machine's key. A key `known` does not hold is given no answer at all.
+/// machine's key. A key `known` does not hold is told so and nothing else.
 /// All of it takes at most `limit`.
 #[cfg(test)]
 pub(crate) fn accept(
@@ -333,14 +393,16 @@ pub(crate) fn accept_search(
         .get_remote_static()
         .and_then(|k| k.try_into().ok())
         .ok_or_else(|| invalid("no key"))?;
-    if !known(&key) {
+    let known = known(&key);
+    let says = if known { b"" } else { UNPAIRED };
+    let n = hs.write_message(says, &mut buf).map_err(io::Error::other)?;
+    write_chunk(&mut stream, &buf[..n], deadline)?;
+    if !known {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "not a paired machine",
         ));
     }
-    let n = hs.write_message(&[], &mut buf).map_err(io::Error::other)?;
-    write_chunk(&mut stream, &buf[..n], deadline)?;
     let noise = hs.into_transport_mode().map_err(io::Error::other)?;
     Ok((Session::new(stream, noise), key))
 }

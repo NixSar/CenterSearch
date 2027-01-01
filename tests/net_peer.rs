@@ -191,7 +191,7 @@ fn a_machine_is_reached_at_whichever_of_its_addresses_works() {
 }
 
 #[test]
-fn an_unknown_key_gets_no_answer() {
+fn an_unknown_key_gets_no_results() {
     let a = node("peer-unknown", "a", answers(0));
     let b = node("peer-unknown", "b", answers(5));
     // `a` holds `b`'s key; `b` has never heard of `a`.
@@ -202,7 +202,7 @@ fn an_unknown_key_gets_no_answer() {
 }
 
 #[test]
-fn an_unpaired_key_gets_no_answer() {
+fn an_unpaired_key_gets_no_results() {
     let a = node("peer-unpaired", "a", answers(0));
     let b = node("peer-unpaired", "b", answers(5));
     pair(&a, &b);

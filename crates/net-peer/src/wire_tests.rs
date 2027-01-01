@@ -99,10 +99,32 @@ fn a_frame_larger_than_its_type_allows_is_refused() {
 }
 
 #[test]
-fn an_unknown_key_is_given_no_answer() {
+fn an_unknown_key_gets_no_session() {
     let (a, b) = linked(None, false);
     assert!(a.is_err());
     assert!(matches!(b, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+}
+
+#[test]
+fn only_the_holder_of_the_key_says_whether_it_is_paired() {
+    let answers = Identity::generate().unwrap();
+    let another = Identity::generate().unwrap().public;
+    for (their, known, wanted) in [
+        (answers.public, true, Reached::Yes),
+        (answers.public, false, Reached::Unpaired),
+        (another, true, Reached::No),
+        (another, false, Reached::No),
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = thread::spawn(move || {
+            let asks = Identity::generate().unwrap();
+            probe(&[addr], LIMIT, &asks, &their, 0, &AtomicBool::new(false))
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let _ = accept(stream, LIMIT, &answers, |_| known);
+        assert_eq!(t.join().unwrap(), wanted);
+    }
 }
 
 #[test]

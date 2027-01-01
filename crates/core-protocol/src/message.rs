@@ -712,7 +712,7 @@ pub enum MachineState {
     Offline,
     /// Reached, and it holds this machine paired.
     Connected,
-    /// Reached, and it does not hold this machine paired.
+    /// It says itself that it does not hold this machine paired.
     Unpaired,
     /// Seen on the network and not reached.
     NotAnswering,
@@ -731,7 +731,7 @@ pub const MAX_MACHINES: usize = 256;
 
 /// The version of the messages two machines exchange. Sent before
 /// anything else; a machine of another version is not answered.
-pub const PEER_PROTOCOL_VERSION: u8 = 10;
+pub const PEER_PROTOCOL_VERSION: u8 = 11;
 /// Rows one machine gives for one search, at most.
 pub const MAX_PEER_ROWS: u32 = 1000;
 /// Settings > Network > "Maximum paired computers".

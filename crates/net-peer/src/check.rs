@@ -1,11 +1,11 @@
 //! Whether the paired machines seen on the network can be reached and hold
-//! this one paired. A check connects and ends after the handshake, which
-//! the other side completes only for a machine it has paired.
+//! this one paired. A check connects and ends after the handshake, in which
+//! the other side proves its key and says whether it holds this one paired.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use core_protocol::message::MachineState;
@@ -16,13 +16,12 @@ use crate::node::{Inner, lock};
 use crate::seen::KEPT;
 use crate::wire::{self, Reached};
 
-/// Between two checks of a machine, at least. One that closed the
-/// connection is checked once more after this long: it does so too when it
-/// ends or has too many connections.
+/// Between two checks of a machine, at least. One that is not reached any
+/// more is checked once more after this long: it may be starting again.
 const AGAIN: Duration = Duration::from_secs(5);
 
-/// The same at its first check: the other side of a pairing just made may
-/// not have stored it yet.
+/// The same when it says at its first check that this one is not paired: the
+/// other side of a pairing just made may not have stored it yet.
 const AGAIN_FIRST: Duration = Duration::from_secs(1);
 
 /// What is known of one machine.
@@ -34,11 +33,11 @@ struct Check {
     not_before: Instant,
     /// The number of the check that runs now.
     running: Option<u64>,
-    /// Another one is to follow as soon as it may: what made it necessary came while
-    /// this one ran.
+    /// Another one is to follow as soon as it may: what made it necessary
+    /// came while this one ran.
     soon: bool,
-    /// It closed the last connection without an answer.
-    closed: bool,
+    /// It said at its first check that this one is not paired.
+    denied: bool,
     /// It was reached since it was seen.
     reached: bool,
     /// Not reached since then.
@@ -53,7 +52,7 @@ impl Check {
             not_before: now,
             running: None,
             soon: false,
-            closed: false,
+            denied: false,
             reached: false,
             silent: None,
         }
@@ -64,7 +63,6 @@ impl Check {
         // A check that still runs knows less.
         self.running = None;
         self.soon = false;
-        self.closed = false;
         self.reached = true;
         self.silent = None;
         self.next = next;
@@ -129,20 +127,19 @@ impl Checks {
         let soon = std::mem::take(&mut c.soon);
         match reached {
             Reached::Yes => c.connected(next),
-            Reached::Closed => {
-                let twice = std::mem::replace(&mut c.closed, true);
+            Reached::Unpaired => {
                 c.silent = None;
-                if !twice && c.state.is_none() {
+                if c.state.is_none() && !std::mem::replace(&mut c.denied, true) {
                     c.not_before = now + AGAIN_FIRST;
-                }
-                c.next = if twice { next } else { c.not_before };
-                if twice {
+                    c.next = c.not_before;
+                } else {
                     c.state = Some(MachineState::Unpaired);
+                    c.next = next;
                 }
             }
             Reached::No => {
-                c.closed = false;
-                c.next = if soon { c.not_before } else { next };
+                let lost = c.state == Some(MachineState::Connected);
+                c.next = if soon || lost { c.not_before } else { next };
                 let silent = *c.silent.get_or_insert(now);
                 // One that was reached was most likely turned off, and the
                 // network tells so within KEPT.
@@ -184,8 +181,10 @@ impl Checks {
     }
 }
 
-/// Checks the machines until the node stops.
+/// Checks the machines until the node stops. Returns when the checks that
+/// run have ended too.
 pub(crate) fn run(inner: &Arc<Inner>) {
+    let mut running: Vec<JoinHandle<()>> = Vec::new();
     while !inner.stopping.load(Ordering::SeqCst) {
         let now = Instant::now();
         let due: Vec<_> = {
@@ -214,14 +213,20 @@ pub(crate) fn run(inner: &Arc<Inner>) {
                 .name("peer-check".into())
                 .spawn(move || {
                     let (me, port) = (&for_thread.identity, for_thread.port);
-                    let reached = wire::probe(&addrs, HANDSHAKE_LIMIT, me, &key, port);
+                    let stopping = &for_thread.stopping;
+                    let reached = wire::probe(&addrs, HANDSHAKE_LIMIT, me, &key, port, stopping);
                     lock(&for_thread.checks).done(&of, number, reached, Instant::now());
                 });
-            if spawned.is_err() {
-                lock(&inner.checks).forget(&hint);
+            match spawned {
+                Ok(t) => running.push(t),
+                Err(_) => lock(&inner.checks).forget(&hint),
             }
         }
+        running.retain(|t| !t.is_finished());
         thread::park_timeout(Duration::from_secs(1));
+    }
+    for t in running {
+        let _ = t.join();
     }
 }
 
@@ -268,23 +273,27 @@ mod tests {
     }
 
     #[test]
-    fn closed_twice_it_has_unpaired_this_machine() {
+    fn a_machine_that_says_so_has_unpaired_this_one() {
         let now = Instant::now();
         let mut checks = Checks::new(Some(EVERY));
         check(&mut checks, Reached::Yes, now);
         let then = now + EVERY;
         assert_eq!(
-            check(&mut checks, Reached::Closed, then),
-            MachineState::Connected
-        );
-        assert_eq!(
-            check(&mut checks, Reached::Closed, then + AGAIN),
+            check(&mut checks, Reached::Unpaired, then),
             MachineState::Unpaired
         );
-        // Paired again.
+        // Paired again: the other side may not have stored it yet.
         checks.forget("a");
         assert_eq!(
-            check(&mut checks, Reached::Yes, then + AGAIN),
+            check(&mut checks, Reached::Unpaired, then),
+            MachineState::Offline
+        );
+        assert_eq!(
+            check(&mut checks, Reached::Unpaired, then + AGAIN_FIRST),
+            MachineState::Unpaired
+        );
+        assert_eq!(
+            check(&mut checks, Reached::Yes, then + AGAIN_FIRST + EVERY),
             MachineState::Connected
         );
     }
@@ -345,15 +354,20 @@ mod tests {
         let mut checks = Checks::new(Some(EVERY));
         let a = ["a".to_owned()];
         check(&mut checks, Reached::Yes, now);
-        // It restarts: closed once, and a request gets no answer either.
-        for (reached, then) in [(Reached::Closed, secs(60)), (Reached::No, secs(200))] {
-            let then = now + then;
-            check(&mut checks, reached, then);
-            checks.soon("a", then + secs(1));
-            assert!(checks.due(&a, then + secs(1)).is_empty());
-            assert!(checks.state("a") != MachineState::Unpaired);
-            check(&mut checks, Reached::Yes, then + AGAIN);
-        }
+        // It starts again, and a request gets no answer either.
+        let then = now + EVERY;
+        assert_eq!(check(&mut checks, Reached::No, then), MachineState::Offline);
+        checks.soon("a", then + secs(1));
+        assert!(checks.due(&a, then + secs(1)).is_empty());
+        assert_eq!(
+            check(&mut checks, Reached::Yes, then + AGAIN),
+            MachineState::Connected
+        );
+        // Lost without a request: once more after as long, then each minute.
+        let then = then + AGAIN + EVERY;
+        check(&mut checks, Reached::No, then);
+        check(&mut checks, Reached::No, then + AGAIN);
+        assert!(checks.due(&a, then + AGAIN * 2).is_empty());
     }
 
     #[test]

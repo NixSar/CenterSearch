@@ -675,20 +675,29 @@ impl Peers {
 
     /// Stops the node, if it runs, and logs what it counted.
     pub fn stop(&self, shared: &Shared) {
-        let _changing = self.changing();
-        // Taken out first: nobody waits for its end.
-        let node = self.node().take();
-        shared.previews.end_all();
-        shared.copies.end_all();
-        self.problem().clear();
-        if let Some(node) = node {
-            let c = node.counts();
-            node.stop();
+        let ended = self.end_node(|| {
+            shared.previews.end_all();
+            shared.copies.end_all();
+        });
+        if let Some(c) = ended {
             shared.log.info(format!(
                 "paired machines: stopped; connections taken {}, refused {}, failed {}",
                 c.taken, c.refused, c.failed
             ));
         }
+    }
+
+    /// Ends what uses the node with `users`, then the node: what it counted.
+    fn end_node(&self, users: impl FnOnce()) -> Option<net_peer::Counts> {
+        let _changing = self.changing();
+        // Taken out first: nobody waits for its end.
+        let node = self.node().take();
+        users();
+        self.problem().clear();
+        let node = node?;
+        let counts = node.counts();
+        node.stop();
+        Some(counts)
     }
 
     /// For Settings > Network.
@@ -767,6 +776,61 @@ impl Peers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_is_told_while_sharing_is_being_turned_off() {
+        let top = std::env::temp_dir().join(format!("cs-peers-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let (asked, was_asked) = std::sync::mpsc::channel();
+        // Answering takes a while, and the node waits for it when it ends.
+        let slow: Answer = Arc::new(move |_, _| {
+            let _ = asked.send(());
+            std::thread::sleep(Duration::from_millis(1500));
+            None
+        });
+        let start = |name: &str| {
+            let folder = top.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            Node::start(net_peer::Config {
+                name: name.into(),
+                folder,
+                bind: Ipv4Addr::LOCALHOST.into(),
+                port: 0,
+                announce: false,
+                idle: net_peer::IDLE,
+                check: None,
+                most: 10,
+                answer: slow.clone(),
+            })
+            .unwrap()
+        };
+        let (own, other) = (start("own"), start("other"));
+        own.add_peer("other", &other.public_key()).unwrap();
+        other.add_peer("own", &own.public_key()).unwrap();
+        let at = (Ipv4Addr::LOCALHOST, own.port()).into();
+        other.add_seen("own", at, &own.public_key());
+        let job = other.ask_job("own", &PeerRequest::StopPreview { id: 1 });
+
+        let peers = Peers::new(PeerConfig {
+            name: Some("own".into()),
+            ..PeerConfig::default()
+        });
+        *peers.node() = Some(own);
+        let limits = Limits { most: 10, rows: 50 };
+        assert_eq!(peers.status(true, limits).name, "own");
+        std::thread::scope(|s| {
+            s.spawn(|| job.unwrap().run(Duration::from_secs(5)));
+            was_asked.recv_timeout(Duration::from_secs(5)).unwrap();
+            let off = s.spawn(|| peers.end_node(|| ()));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!off.is_finished(), "it ends at once: nothing is tested");
+            assert_eq!(peers.status(true, limits).name, "");
+            assert!(!off.is_finished(), "the status waited for the end");
+            assert!(off.join().unwrap().is_some());
+        });
+        other.stop();
+        let _ = std::fs::remove_dir_all(&top);
+    }
 
     #[test]
     fn two_accounts_of_a_computer_have_two_names() {
